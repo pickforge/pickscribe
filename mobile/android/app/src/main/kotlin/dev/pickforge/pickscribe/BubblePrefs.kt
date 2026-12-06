@@ -27,7 +27,7 @@ class BubblePrefs(context: Context) {
 
     fun savePlacement(placement: BubblePlacement) = prefs.edit()
         .putBoolean(RIGHT, placement.right)
-        .putFloat(HEIGHT, placement.height)
+        .putFloat(HEIGHT, placement.fraction)
         .remove(X)
         .remove(Y)
         .apply()

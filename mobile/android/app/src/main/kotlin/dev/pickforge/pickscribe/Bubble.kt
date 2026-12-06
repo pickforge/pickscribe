@@ -16,6 +16,7 @@ import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.widget.LinearLayout
@@ -101,19 +102,34 @@ class Bubble(
         prefs.savePlacement(prefs.placement ?: nearestEdge(x, y))
     }
 
-    private fun nearestEdge(x: Int, y: Int): BubblePlacement {
-        val screen = context.resources.displayMetrics
-        return BubblePlacement.nearest(x, y, sizePx(), screen.widthPixels, screen.heightPixels, dp(EDGE_MARGIN_DP))
+    private fun nearestEdge(x: Int, y: Int) = BubblePlacement.nearest(x, y, sizePx(), restArea())
+
+    // The screen without the status bar, the navigation bar, the camera cutout, and a margin, so
+    // the bubble never rests over the clock or the system buttons.
+    private fun restArea(): BubblePlacement.Area {
+        val margin = dp(EDGE_MARGIN_DP)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            val screen = context.resources.displayMetrics
+            return BubblePlacement.Area(margin, margin, screen.widthPixels - margin, screen.heightPixels - margin)
+        }
+        val metrics = windows.currentWindowMetrics
+        val bars = metrics.windowInsets.getInsetsIgnoringVisibility(
+            WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout(),
+        )
+        return BubblePlacement.Area(
+            left = metrics.bounds.left + bars.left + margin,
+            top = metrics.bounds.top + bars.top + margin,
+            right = metrics.bounds.right - bars.right - margin,
+            bottom = metrics.bounds.bottom - bars.bottom - margin,
+        )
     }
 
     // The saved edge and height on the current screen, which changes when the phone rotates or
     // a foldable opens.
     private fun restPosition(): Pair<Int, Int> {
-        val screen = context.resources.displayMetrics
         val placement = prefs.placement ?: BubblePlacement.DEFAULT
-        val margin = dp(EDGE_MARGIN_DP)
-        return placement.x(params.width, screen.widthPixels, margin) to
-            placement.y(params.height, screen.heightPixels, margin)
+        val area = restArea()
+        return placement.x(params.width, area) to placement.y(params.height, area)
     }
 
     private fun placeAtRest() {
@@ -124,11 +140,12 @@ class Bubble(
         if (shown) windows.updateViewLayout(view, params)
     }
 
-    /** Slides the bubble from where it was dropped to its edge. */
+    /** Slides the bubble from ([x], [y]), where it was dropped or stopped, to its edge. */
     private fun settleFrom(x: Int, y: Int) {
         settle?.cancel()
         if (!shown) return
         val (restX, restY) = restPosition()
+        if (x == restX && y == restY) return
         params.x = x
         params.y = y
         windows.updateViewLayout(view, params)
@@ -249,10 +266,12 @@ class Bubble(
                             actions.onTap()
                         }
                     }
+                    // A touch that was not a drag may have stopped a slide on its way.
+                    if (!dragging) settleFrom(params.x, params.y)
                 }
                 MotionEvent.ACTION_CANCEL -> {
                     view.removeCallbacks(longPressCheck)
-                    if (dragging) finishDrag()
+                    if (dragging) finishDrag() else settleFrom(params.x, params.y)
                 }
             }
             true
