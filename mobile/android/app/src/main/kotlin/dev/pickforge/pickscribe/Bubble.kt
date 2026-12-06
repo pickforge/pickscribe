@@ -47,7 +47,8 @@ class Bubble(
 
     val view = BubbleView(context)
     private val windows = context.getSystemService(WindowManager::class.java)
-    private val density = context.resources.displayMetrics.density
+    // Read each time, since a foldable's two screens can differ.
+    private val density get() = context.resources.displayMetrics.density
     private val params = overlayParams(sizePx(), sizePx()).apply { gravity = Gravity.TOP or Gravity.START }
     private var shown = false
     private var target: TextView? = null
@@ -108,20 +109,26 @@ class Bubble(
     // the bubble never rests over the clock or the system buttons.
     private fun restArea(): BubblePlacement.Area {
         val margin = dp(EDGE_MARGIN_DP)
+        val screen = screen()
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            val screen = context.resources.displayMetrics
-            return BubblePlacement.Area(margin, margin, screen.widthPixels - margin, screen.heightPixels - margin)
+            return BubblePlacement.Area(margin, margin, screen.right - margin, screen.bottom - margin)
         }
-        val metrics = windows.currentWindowMetrics
-        val bars = metrics.windowInsets.getInsetsIgnoringVisibility(
+        val bars = windows.currentWindowMetrics.windowInsets.getInsetsIgnoringVisibility(
             WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout(),
         )
         return BubblePlacement.Area(
-            left = metrics.bounds.left + bars.left + margin,
-            top = metrics.bounds.top + bars.top + margin,
-            right = metrics.bounds.right - bars.right - margin,
-            bottom = metrics.bounds.bottom - bars.bottom - margin,
+            left = screen.left + bars.left + margin,
+            top = screen.top + bars.top + margin,
+            right = screen.right - bars.right - margin,
+            bottom = screen.bottom - bars.bottom - margin,
         )
+    }
+
+    // The screen in the pixels the overlay windows are placed in.
+    private fun screen(): Rect {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) return windows.currentWindowMetrics.bounds
+        val metrics = context.resources.displayMetrics
+        return Rect(0, 0, metrics.widthPixels, metrics.heightPixels)
     }
 
     // The saved edge and height on the current screen, which changes when the phone rotates or
@@ -181,16 +188,16 @@ class Bubble(
             View.MeasureSpec.makeMeasureSpec(dp(260), View.MeasureSpec.AT_MOST),
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
         )
-        val screen = context.resources.displayMetrics
+        val screen = screen()
         val gap = dp(10)
-        val onRight = params.x + params.width / 2 > screen.widthPixels / 2
+        val onRight = params.x + params.width / 2 > screen.centerX()
         val layout = overlayParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
             x = if (onRight) params.x - label.measuredWidth - gap else params.x + params.width + gap
-            x = x.coerceIn(gap, screen.widthPixels - label.measuredWidth - gap)
+            x = x.coerceIn(gap, screen.right - label.measuredWidth - gap)
             y = params.y + (params.height - label.measuredHeight) / 2
             flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         }
@@ -271,7 +278,9 @@ class Bubble(
                 }
                 MotionEvent.ACTION_CANCEL -> {
                     view.removeCallbacks(longPressCheck)
-                    if (dragging) finishDrag() else settleFrom(params.x, params.y)
+                    // The system took the touch away, which is not a drop: the bubble goes back.
+                    hideTarget()
+                    settleFrom(params.x, params.y)
                 }
             }
             true
@@ -295,8 +304,8 @@ class Bubble(
     }
 
     private fun targetCenter(): Pair<Float, Float> {
-        val screen = context.resources.displayMetrics
-        return screen.widthPixels / 2f to screen.heightPixels - TARGET_MARGIN_DP * density
+        val screen = screen()
+        return screen.exactCenterX() to screen.bottom - TARGET_MARGIN_DP * density
     }
 
     private fun isOverTarget(): Boolean {
@@ -419,7 +428,11 @@ class Bubble(
         WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
         PixelFormat.TRANSLUCENT,
-    )
+    ).apply {
+        // Positions count from the corner of the screen on every Android version, not from
+        // below the status bar.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) fitInsetsTypes = 0
+    }
 
     companion object {
         private const val TARGET_DP = 64
