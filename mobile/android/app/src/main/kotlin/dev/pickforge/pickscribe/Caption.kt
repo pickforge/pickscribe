@@ -20,6 +20,7 @@ class Caption(private val context: Context, private val params: WindowManager.La
     // Read each time, since a foldable's two screens can differ.
     private val density get() = context.resources.displayMetrics.density
     private var label: TextView? = null
+    private var text = ""
 
     init {
         params.gravity = Gravity.TOP or Gravity.START
@@ -28,16 +29,25 @@ class Caption(private val context: Context, private val params: WindowManager.La
 
     private fun dp(value: Int) = (value * density).toInt()
 
-    /** Shows [text] beside [bubble] on [screen], or removes the caption when the text is empty. */
-    fun show(text: String, bubble: Rect, screen: Rect) {
+    /**
+     * Shows [text] beside [bubble] inside [area], or removes the caption when the text is
+     * empty.
+     */
+    fun show(text: String, bubble: Rect, area: Rect) {
+        this.text = text
+        place(bubble, area)
+    }
+
+    /** Puts the caption beside [bubble] again after the bubble or the screen changed. */
+    fun place(bubble: Rect, area: Rect) {
         if (text.isBlank()) {
             remove()
             return
         }
         val view = label ?: create()
         val gap = dp(10)
-        val left = bubble.left - 2 * gap
-        val right = screen.right - bubble.right - 2 * gap
+        val left = bubble.left - area.left - gap
+        val right = area.right - bubble.right - gap
         val onLeft = left > right
         val width = minOf(dp(MAX_WIDTH_DP), maxOf(left, right)).coerceAtLeast(dp(MIN_WIDTH_DP))
         view.maxWidth = width
@@ -47,9 +57,9 @@ class Caption(private val context: Context, private val params: WindowManager.La
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
         )
         val x = if (onLeft) bubble.left - gap - view.measuredWidth else bubble.right + gap
-        params.x = x.coerceIn(0, maxOf(0, screen.right - view.measuredWidth))
+        params.x = x.coerceIn(area.left, maxOf(area.left, area.right - view.measuredWidth))
         params.y = (bubble.centerY() - view.measuredHeight / 2)
-            .coerceIn(0, maxOf(0, screen.bottom - view.measuredHeight))
+            .coerceIn(area.top, maxOf(area.top, area.bottom - view.measuredHeight))
         if (label == null) {
             windows.addView(view, params)
             label = view
@@ -59,6 +69,7 @@ class Caption(private val context: Context, private val params: WindowManager.La
     }
 
     fun remove() {
+        text = ""
         label?.let(windows::removeView)
         label = null
     }
@@ -81,7 +92,11 @@ class Caption(private val context: Context, private val params: WindowManager.La
     private fun tail(view: TextView, text: String, width: Int): String {
         var shown = text
         while (true) {
-            val layout = StaticLayout.Builder.obtain(shown, 0, shown.length, view.paint, width).build()
+            // The same line breaks as the view, or the view could wrap to one line more.
+            val layout = StaticLayout.Builder.obtain(shown, 0, shown.length, view.paint, width)
+                .setBreakStrategy(view.breakStrategy)
+                .setHyphenationFrequency(view.hyphenationFrequency)
+                .build()
             if (layout.lineCount <= MAX_LINES) return shown
             // At least two characters, so the text gets shorter even after adding the ellipsis.
             val cut = layout.getLineStart(layout.lineCount - MAX_LINES).coerceAtLeast(2)

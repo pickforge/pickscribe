@@ -69,7 +69,18 @@ class Bubble(
     /** Where the bubble is on screen, for windows placed beside it. */
     val frame get() = Rect(params.x, params.y, params.x + params.width, params.y + params.height)
 
+    /** Where the bubble may rest, which also holds the windows placed beside it. */
+    val area get() = restArea().let { Rect(it.left, it.top, it.right, it.bottom) }
+
+    /** Runs each time the bubble moves, so a window beside it can follow. */
+    var onMoved: (() -> Unit)? = null
+
     private fun dp(value: Int) = (value * density).toInt()
+
+    private fun moved() {
+        if (shown) windows.updateViewLayout(view, params)
+        onMoved?.invoke()
+    }
 
     /** Shows the bubble. Returns true when it was hidden before. */
     fun show(): Boolean {
@@ -148,7 +159,7 @@ class Bubble(
 
     // The screen in the pixels the overlay windows are placed in. Before Android 11 the system
     // places them inside the system bars and the cutout, in the space the configuration gives.
-    fun screen(): Rect {
+    private fun screen(): Rect {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) return windows.currentWindowMetrics.bounds
         val space = context.resources.configuration
         return Rect(0, 0, dp(space.screenWidthDp), dp(space.screenHeightDp))
@@ -167,7 +178,7 @@ class Bubble(
         val (x, y) = restPosition()
         params.x = x
         params.y = y
-        if (shown) windows.updateViewLayout(view, params)
+        moved()
     }
 
     /** Slides the bubble from ([x], [y]), where it was dropped or stopped, to its edge. */
@@ -179,7 +190,7 @@ class Bubble(
         // to go.
         params.x = x
         params.y = y
-        windows.updateViewLayout(view, params)
+        moved()
         if (x == restX && y == restY) return
         settle = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = SETTLE_MS
@@ -188,7 +199,7 @@ class Bubble(
                 val progress = it.animatedValue as Float
                 params.x = x + ((restX - x) * progress).roundToInt()
                 params.y = y + ((restY - y) * progress).roundToInt()
-                if (shown) windows.updateViewLayout(view, params)
+                moved()
             }
             start()
         }
@@ -280,7 +291,7 @@ class Bubble(
                     if (dragging && shown) {
                         params.x = startX + dx.toInt()
                         params.y = startY + dy.toInt()
-                        windows.updateViewLayout(view, params)
+                        moved()
                         highlightTarget(isOverTarget())
                     }
                 }

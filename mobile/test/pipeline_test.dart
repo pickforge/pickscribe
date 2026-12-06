@@ -161,7 +161,7 @@ void main() {
     await settings.update(settings.settings.copyWith(model: nemotron.id, languages: languages));
   }
 
-  // Feeds [audio] in 200 ms pieces, like the bubble service.
+  // Feeds [audio] in 200 ms pieces.
   void stream(int session, Float32List audio) {
     for (var start = 0; start < audio.length; start += 3200) {
       pipeline.audio(
@@ -311,6 +311,29 @@ void main() {
       expect(live.calls, ['start 21 auto', 'audio 21 1600']);
       expect(liveLoads, 1);
       await pipeline.finish(21, Float32List(0));
+    });
+
+    test('the streaming model is freed when the bubble shows after a switch to Whisper', () async {
+      await useStreaming();
+      pipeline.warm();
+      await pumpEventQueue();
+      await settings.update(settings.settings.copyWith(model: whisperModel.file));
+      pipeline.warm();
+      await pumpEventQueue();
+      expect(live.disposed, isTrue);
+    });
+
+    test('release frees the streaming model, but not during a dictation', () async {
+      await useStreaming();
+      pipeline.begin(22);
+      await pumpEventQueue();
+      pipeline.release();
+      await pumpEventQueue();
+      expect(live.disposed, isFalse);
+      await pipeline.finish(22, Float32List(0));
+      pipeline.release();
+      await pumpEventQueue();
+      expect(live.disposed, isTrue);
     });
 
     test('a Whisper model is not loaded before the first tap', () async {

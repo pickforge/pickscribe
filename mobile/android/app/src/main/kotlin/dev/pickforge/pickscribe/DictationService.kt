@@ -66,6 +66,8 @@ class DictationService : AccessibilityService(), Bubble.Actions {
         bubble = Bubble(this, prefs, this)
         val wrap = WindowManager.LayoutParams.WRAP_CONTENT
         caption = Caption(this, bubble.overlayParams(wrap, wrap))
+        // The caption follows a drag, the slide to the edge, a rotation, and a fold.
+        bubble.onMoved = { caption.place(bubble.frame, bubble.area) }
         prefs.listen(prefsListener)
         val engine = FlutterEngineCache.getInstance().get(PickScribeApplication.ENGINE_ID)
             ?: error("the Flutter engine starts with the application")
@@ -272,7 +274,7 @@ class DictationService : AccessibilityService(), Bubble.Actions {
     private fun showPartial(forSession: Int?, text: String?) {
         if (forSession != session || (state != State.LISTENING && state != State.THINKING)) return
         bubble.removeHint()
-        caption.show(text.orEmpty(), bubble.frame, bubble.screen())
+        caption.show(text.orEmpty(), bubble.frame, bubble.area)
     }
 
     // Whisper uses fewer threads once the phone throttles.

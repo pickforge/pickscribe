@@ -89,9 +89,19 @@ class Pipeline {
   void warm() {
     if (_recording != null || _dictation != null) return;
     final model = _currentModel();
-    if (model is! StreamingModel) return;
+    if (model is! StreamingModel) {
+      // The streaming model must not stay loaded after a switch to Whisper.
+      _freeLive();
+      return;
+    }
     _freeWhisper();
     _liveAt(models.dirOf(model).path).ignore();
+  }
+
+  /// Frees the streaming model for a screen that loads its own copy. The next dictation or
+  /// bubble loads it again.
+  void release() {
+    if (_dictation == null) _freeLive();
   }
 
   /// Starts recording [session] and loads the model while the user speaks. [thermal] is

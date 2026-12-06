@@ -336,9 +336,11 @@ class _LanguagesSheet extends StatelessWidget {
               children: [
                 Text('Languages', style: Theme.of(context).textTheme.titleLarge),
                 const SizedBox(height: 6),
-                const Text(
-                  'Each dictation uses the most likely of these.',
-                  style: TextStyle(color: Palette.muted),
+                Text(
+                  modelById(store.settings.model) is StreamingModel
+                      ? 'With more than one, the model picks from every language it knows.'
+                      : 'Each dictation uses the most likely of these.',
+                  style: const TextStyle(color: Palette.muted),
                 ),
                 const SizedBox(height: 16),
                 Wrap(

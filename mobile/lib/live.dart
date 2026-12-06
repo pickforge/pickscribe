@@ -67,7 +67,7 @@ class LiveEngine implements LiveTranscriber {
   static Future<LiveEngine> load(String dir) async {
     final engine = LiveEngine._(ReceivePort());
     final port = engine._replies.sendPort;
-    // A crash in native code ends the isolate without a reply, so its exit fails what waits.
+    // An uncaught error ends the isolate without a reply, so its exit fails what waits.
     await Isolate.spawn(
       _work,
       (port, dir),
@@ -149,8 +149,51 @@ class LiveEngine implements LiveTranscriber {
 
 const _rate = 16000;
 
-/// Runs on the engine's isolate. Messages arrive in order, so audio sent while the model
-/// loads waits in the port and is decoded right after.
+/// One dictation in a streaming recognizer, so tests can stand in for sherpa-onnx.
+abstract interface class LiveStream {
+  /// Adds audio. Returns the text so far when a whole chunk was decoded, otherwise null.
+  String? add(Float32List pcm);
+
+  /// Decodes what is left and returns the whole text.
+  String end();
+
+  void free();
+}
+
+class _SherpaStream implements LiveStream {
+  _SherpaStream(this._recognizer, String language)
+    : _stream = _recognizer.createStream()..setOption(key: 'language', value: language);
+
+  final sherpa.OnlineRecognizer _recognizer;
+  final sherpa.OnlineStream _stream;
+
+  @override
+  String? add(Float32List pcm) {
+    _stream.acceptWaveform(samples: pcm, sampleRate: _rate);
+    return _recognizer.isReady(_stream) ? _decode() : null;
+  }
+
+  @override
+  String end() {
+    // Zeros after the speech let the last chunk through the encoder.
+    _stream
+      ..acceptWaveform(samples: Float32List(_rate * 8 ~/ 10), sampleRate: _rate)
+      ..inputFinished();
+    return _decode();
+  }
+
+  String _decode() {
+    while (_recognizer.isReady(_stream)) {
+      _recognizer.decode(_stream);
+    }
+    return cleanLiveText(_recognizer.getResult(_stream).text);
+  }
+
+  @override
+  void free() => _stream.free();
+}
+
+/// Runs on the engine's isolate. Messages arrive in order.
 void _work((SendPort, String) setup) {
   final (out, dir) = setup;
   final inbox = ReceivePort();
@@ -181,16 +224,31 @@ void _work((SendPort, String) setup) {
     return;
   }
   out.send(('loaded',));
-  sherpa.OnlineStream? stream;
+  inbox.listen(
+    liveWorker(
+      out.send,
+      open: (language) => _SherpaStream(recognizer, language),
+      close: () {
+        recognizer.free();
+        inbox.close();
+      },
+    ),
+  );
+}
+
+/// Handles the messages of [LiveEngine] for one recognizer and answers through [send].
+/// [open] starts a stream in a language, and [close] frees the recognizer.
+void Function(Object? message) liveWorker(
+  void Function(Object reply) send, {
+  required LiveStream Function(String language) open,
+  required void Function() close,
+}) {
+  LiveStream? stream;
   int? session;
   var shown = '';
-
-  String decode(sherpa.OnlineStream stream) {
-    while (recognizer.isReady(stream)) {
-      recognizer.decode(stream);
-    }
-    return cleanLiveText(recognizer.getResult(stream).text);
-  }
+  // A stream that failed before its finish arrived, so that finish reports the error.
+  int? failed;
+  var failure = '';
 
   void drop() {
     stream?.free();
@@ -198,44 +256,39 @@ void _work((SendPort, String) setup) {
     session = null;
   }
 
-  inbox.listen((message) {
+  return (message) {
     try {
       switch (message) {
         case ('start', final int id, final String language):
           drop();
-          stream = recognizer.createStream()..setOption(key: 'language', value: language);
+          stream = open(language);
           session = id;
           shown = '';
         case ('audio', final int id, final Float32List pcm) when id == session:
-          final current = stream!..acceptWaveform(samples: pcm, sampleRate: _rate);
-          final text = decode(current);
-          if (text != shown) {
+          final text = stream!.add(pcm);
+          if (text != null && text != shown) {
             shown = text;
-            out.send(('partial', id, text));
+            send(('partial', id, text));
           }
         case ('finish', final int id):
           if (id != session) {
-            out.send(('cancelled', id));
+            send(id == failed ? ('error', id, failure) : ('cancelled', id));
             return;
           }
-          // Zeros after the speech let the last chunk through the encoder.
-          final current = stream!
-            ..acceptWaveform(samples: Float32List(_rate * 8 ~/ 10), sampleRate: _rate)
-            ..inputFinished();
-          final text = decode(current);
+          final text = stream!.end();
           drop();
-          out.send(('final', id, text));
+          send(('final', id, text));
         case ('cancel', final int id) when id == session:
           drop();
         case ('dispose',):
           drop();
-          recognizer.free();
-          inbox.close();
+          close();
       }
     } catch (error) {
-      final id = session;
+      failed = session;
+      failure = 'Transcription failed: $error';
       drop();
-      if (id != null) out.send(('error', id, 'Transcription failed: $error'));
+      if (failed != null) send(('error', failed!, failure));
     }
-  });
+  };
 }

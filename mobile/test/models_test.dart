@@ -33,6 +33,15 @@ void main() {
     expect(store.settings.languages, ['pt']);
   });
 
+  test('a partial file from a killed download is removed at start', () {
+    final folder = manager.dirOf(nemotron)..createSync();
+    final part = File('${folder.path}/encoder.int8.onnx.part')..writeAsStringSync('half');
+    final kept = File('${folder.path}/tokens.txt')..writeAsStringSync('tokens');
+    ModelManager(dir);
+    expect(part.existsSync(), isFalse);
+    expect(kept.existsSync(), isTrue);
+  });
+
   test('the streaming model is recommended and listed first', () {
     expect(recommendedModel, nemotron);
     expect(models.first, nemotron);
