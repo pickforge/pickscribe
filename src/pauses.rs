@@ -80,12 +80,9 @@ impl SpeechLevels {
         }
         if let Some(threshold) = self.threshold() {
             let mut quiet = 0;
-            for i in first + MIN_PART / FRAME..len {
-                quiet = if self.levels[i] < threshold {
-                    quiet + 1
-                } else {
-                    0
-                };
+            let levels = self.levels.iter().enumerate();
+            for (i, level) in levels.skip(first + MIN_PART / FRAME) {
+                quiet = if *level < threshold { quiet + 1 } else { 0 };
                 if quiet == PAUSE_FRAMES {
                     return Some((i + 1 - PAUSE_FRAMES / 2) * FRAME);
                 }
@@ -105,8 +102,9 @@ impl SpeechLevels {
         };
         let last = (end / FRAME).min(self.levels.len());
         let mut span: Option<(usize, usize)> = None;
-        for i in start / FRAME..last {
-            if self.levels[i] >= threshold {
+        let levels = self.levels.iter().enumerate().take(last);
+        for (i, level) in levels.skip(start / FRAME) {
+            if *level >= threshold {
                 span = Some((span.map_or(i, |(from, _)| from), i + 1));
             }
         }
