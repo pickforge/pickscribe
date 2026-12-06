@@ -13,11 +13,24 @@ class BubblePrefs(context: Context) {
     val blockedApps: Set<String> get() = prefs.getStringSet(BLOCKED, emptySet()).orEmpty()
     val snoozedUntil: Long get() = prefs.getLong(SNOOZED_UNTIL, 0)
 
-    /** The saved position, or null before the first drag. */
-    val position: Pair<Int, Int>?
+    /** The saved edge and height, or null before the first drag. */
+    val placement: BubblePlacement?
+        get() = if (prefs.contains(HEIGHT)) {
+            BubblePlacement(prefs.getBoolean(RIGHT, true), prefs.getFloat(HEIGHT, 0f))
+        } else {
+            null
+        }
+
+    /** Pixels saved by versions that let the bubble rest anywhere, or null. */
+    val legacyPosition: Pair<Int, Int>?
         get() = if (prefs.contains(X)) prefs.getInt(X, 0) to prefs.getInt(Y, 0) else null
 
-    fun savePosition(x: Int, y: Int) = prefs.edit().putInt(X, x).putInt(Y, y).apply()
+    fun savePlacement(placement: BubblePlacement) = prefs.edit()
+        .putBoolean(RIGHT, placement.right)
+        .putFloat(HEIGHT, placement.height)
+        .remove(X)
+        .remove(Y)
+        .apply()
 
     /** Sets the look, keeping each value inside the range the settings screen offers. */
     fun setLook(sizeDp: Int?, opacity: Float?) {
@@ -63,6 +76,8 @@ class BubblePrefs(context: Context) {
         const val OPACITY = "opacity"
         const val BLOCKED = "blocked_apps"
         const val SNOOZED_UNTIL = "snoozed_until"
+        private const val RIGHT = "right"
+        private const val HEIGHT = "height"
         private const val X = "x"
         private const val Y = "y"
         const val DEFAULT_SIZE_DP = 56

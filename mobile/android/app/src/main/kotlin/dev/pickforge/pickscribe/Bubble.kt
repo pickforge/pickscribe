@@ -1,28 +1,34 @@
 package dev.pickforge.pickscribe
 
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.content.res.ColorStateList
+import android.os.Build
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import android.widget.LinearLayout
 import android.widget.TextView
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 /**
  * Owns the bubble window and its gestures. A tap goes to the service, a long press starts a raw
  * dictation, and dropping the bubble on the X at the bottom goes to the service too, which
- * cancels a dictation or opens the snooze menu.
+ * cancels a dictation or opens the snooze menu. Dropped anywhere else, the bubble slides to the
+ * nearest side edge, so it never rests over the text.
  */
 class Bubble(
     private val context: Context,
@@ -48,8 +54,10 @@ class Bubble(
     private var menu: View? = null
     private var hint: TextView? = null
     private val hideHint = Runnable { removeHint() }
+    private var settle: ValueAnimator? = null
 
     init {
+        migratePosition()
         attachGestures()
     }
 
@@ -68,6 +76,7 @@ class Bubble(
         if (!shown) return
         // A removed view gets no ACTION_UP, so a pending long press must not outlive it.
         longPressCheck?.let(view::removeCallbacks)
+        settle?.cancel()
         hideTarget()
         windows.removeView(view)
         shown = false
@@ -78,25 +87,62 @@ class Bubble(
         params.width = sizePx()
         params.height = sizePx()
         view.alpha = prefs.opacity
-        placeAtSaved()
+        // A drag that starts on the bubble at the edge must move it, not go Back.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            view.systemGestureExclusionRects = listOf(Rect(0, 0, params.width, params.height))
+        }
+        placeAtRest()
     }
 
-    private fun placeAtSaved() {
-        val saved = prefs.position
+    // Earlier versions let the bubble rest anywhere and saved pixels. That spot moves to its
+    // nearest edge once, before the service listens for changes to the settings.
+    private fun migratePosition() {
+        val (x, y) = prefs.legacyPosition ?: return
+        prefs.savePlacement(prefs.placement ?: nearestEdge(x, y))
+    }
+
+    private fun nearestEdge(x: Int, y: Int): BubblePlacement {
         val screen = context.resources.displayMetrics
-        place(
-            saved?.first ?: (screen.widthPixels - params.width - dp(8)),
-            saved?.second ?: (screen.heightPixels * 0.42f).toInt(),
-        )
+        return BubblePlacement.nearest(x, y, sizePx(), screen.widthPixels, screen.heightPixels, dp(EDGE_MARGIN_DP))
+    }
+
+    // The saved edge and height on the current screen, which changes when the phone rotates or
+    // a foldable opens.
+    private fun restPosition(): Pair<Int, Int> {
+        val screen = context.resources.displayMetrics
+        val placement = prefs.placement ?: BubblePlacement.DEFAULT
+        val margin = dp(EDGE_MARGIN_DP)
+        return placement.x(params.width, screen.widthPixels, margin) to
+            placement.y(params.height, screen.heightPixels, margin)
+    }
+
+    private fun placeAtRest() {
+        settle?.cancel()
+        val (x, y) = restPosition()
+        params.x = x
+        params.y = y
         if (shown) windows.updateViewLayout(view, params)
     }
 
-    // Keeps the whole bubble on screen, since a position saved in another orientation or on
-    // another display can lie outside this one.
-    private fun place(x: Int, y: Int) {
-        val screen = context.resources.displayMetrics
-        params.x = x.coerceIn(0, maxOf(0, screen.widthPixels - params.width))
-        params.y = y.coerceIn(0, maxOf(0, screen.heightPixels - params.height))
+    /** Slides the bubble from where it was dropped to its edge. */
+    private fun settleFrom(x: Int, y: Int) {
+        settle?.cancel()
+        if (!shown) return
+        val (restX, restY) = restPosition()
+        params.x = x
+        params.y = y
+        windows.updateViewLayout(view, params)
+        settle = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = SETTLE_MS
+            interpolator = DecelerateInterpolator(2f)
+            addUpdateListener {
+                val progress = it.animatedValue as Float
+                params.x = x + ((restX - x) * progress).roundToInt()
+                params.y = y + ((restY - y) * progress).roundToInt()
+                if (shown) windows.updateViewLayout(view, params)
+            }
+            start()
+        }
     }
 
     /** Shows a short message beside the bubble, since toasts from a background app are hidden. */
@@ -164,6 +210,7 @@ class Bubble(
         view.setOnTouchListener { _, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    settle?.cancel()
                     downX = event.rawX
                     downY = event.rawY
                     startX = params.x
@@ -191,7 +238,12 @@ class Bubble(
                 MotionEvent.ACTION_UP -> {
                     view.removeCallbacks(longPressCheck)
                     when {
-                        dragging -> finishDrag()
+                        dragging -> {
+                            // The finger can lift past the last move that was delivered.
+                            params.x = startX + (event.rawX - downX).toInt()
+                            params.y = startY + (event.rawY - downY).toInt()
+                            finishDrag()
+                        }
                         !pressedLong -> {
                             view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                             actions.onTap()
@@ -211,12 +263,15 @@ class Bubble(
         val overTarget = isOverTarget()
         hideTarget()
         if (overTarget) {
-            placeAtSaved()
+            placeAtRest()
             actions.onDropped()
         } else {
-            place(params.x, params.y)
-            if (shown) windows.updateViewLayout(view, params)
-            prefs.savePosition(params.x, params.y)
+            val x = params.x
+            val y = params.y
+            // Saving places the bubble at its edge through the settings listener, so the slide
+            // starts after it.
+            prefs.savePlacement(nearestEdge(x, y))
+            settleFrom(x, y)
         }
     }
 
@@ -350,6 +405,8 @@ class Bubble(
     companion object {
         private const val TARGET_DP = 64
         private const val TARGET_MARGIN_DP = 96
+        private const val EDGE_MARGIN_DP = 8
+        private const val SETTLE_MS = 220L
         private const val HINT_MS = 3_000L
         private val TEXT = Color.parseColor("#F2F2F3")
         private val EMBER = Color.parseColor("#FF7A1A")
