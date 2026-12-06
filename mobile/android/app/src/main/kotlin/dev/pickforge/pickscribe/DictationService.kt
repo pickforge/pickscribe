@@ -5,10 +5,8 @@ import android.accessibilityservice.AccessibilityService
 import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.content.pm.PackageManager
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.os.PowerManager
 import android.util.Log
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
@@ -37,7 +35,12 @@ class DictationService : AccessibilityService(), Bubble.Actions {
         override fun run() {
             if (state != State.LISTENING) return
             val pcm = recorder.takeNew()
-            if (pcm.isNotEmpty()) pipeline.invokeMethod("audio", mapOf("session" to session, "pcm" to pcm))
+            if (pcm.isNotEmpty()) {
+                pipeline.invokeMethod(
+                    "audio",
+                    mapOf("session" to session, "pcm" to pcm, "thermal" to thermalStatus()),
+                )
+            }
             main.postDelayed(this, STREAM_MS)
         }
     }
@@ -231,7 +234,13 @@ class DictationService : AccessibilityService(), Bubble.Actions {
         val send = {
             pipeline.invokeMethod(
                 "finish",
-                mapOf("session" to mine, "pcm" to rest, "raw" to raw, "app" to app),
+                mapOf(
+                    "session" to mine,
+                    "pcm" to rest,
+                    "raw" to raw,
+                    "app" to app,
+                    "thermal" to thermalStatus(),
+                ),
                 object : MethodChannel.Result {
                     override fun success(result: Any?) {
                         if (mine == session) deliver(result as? Map<*, *>)
@@ -276,14 +285,6 @@ class DictationService : AccessibilityService(), Bubble.Actions {
         bubble.removeHint()
         caption.show(text.orEmpty(), bubble.frame, bubble.area)
     }
-
-    // Whisper uses fewer threads once the phone throttles.
-    private fun thermalStatus(): Int =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            getSystemService(PowerManager::class.java).currentThermalStatus
-        } else {
-            0
-        }
 
     private fun deliver(result: Map<*, *>?) {
         val text = result?.get("text") as? String

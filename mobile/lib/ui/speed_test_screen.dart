@@ -73,16 +73,24 @@ class _SpeedTestScreenState extends State<SpeedTestScreen> {
     final languages = services.settings.settings.languages;
     final manager = services.models;
     setState(() => _busy = true);
+    // A dictation uses fewer threads than the setting on a hot phone or with few big cores,
+    // so the test does the same.
+    final threads = whisperThreads(
+      _threads,
+      bigCores: bigCores(),
+      thermal: await services.system.bridge.thermal(),
+    );
     // The test loads its own copy of each model, and two copies may not fit in memory.
-    await services.pipeline.release();
-    for (final model in models.where(manager.isDownloaded)) {
-      switch (model) {
-        case WhisperModel():
-          await _runWhisper(manager.fileOf(model).path, model, audio, name, languages);
-        case StreamingModel():
-          await _runLive(manager.dirOf(model).path, model, audio, name, languages);
+    await services.pipeline.suspend(() async {
+      for (final model in models.where(manager.isDownloaded)) {
+        switch (model) {
+          case WhisperModel():
+            await _runWhisper(manager.fileOf(model).path, model, audio, name, languages, threads);
+          case StreamingModel():
+            await _runLive(manager.dirOf(model).path, model, audio, name, languages);
+        }
       }
-    }
+    });
     if (mounted) setState(() => _busy = false);
   }
 
@@ -92,6 +100,7 @@ class _SpeedTestScreenState extends State<SpeedTestScreen> {
     Float32List audio,
     String name,
     List<String> languages,
+    int threads,
   ) async {
     final seconds = audio.length / sampleRate;
     final clock = Stopwatch()..start();
@@ -103,7 +112,7 @@ class _SpeedTestScreenState extends State<SpeedTestScreen> {
         final result = await whisper.transcribe(
           audio,
           languages: languages,
-          threads: _threads,
+          threads: threads,
           beamSize: _beam,
         );
         final ms = clock.elapsedMilliseconds;
@@ -111,7 +120,7 @@ class _SpeedTestScreenState extends State<SpeedTestScreen> {
           _Result(
             '${model.name} · ${(ms / 1000).toStringAsFixed(1)} s',
             '$name ${seconds.toStringAsFixed(1)} s, ${(ms / 1000 / seconds).toStringAsFixed(2)}× real time, '
-                'load ${loadMs}ms, $_threads threads, beam $_beam, ${result.language}',
+                'load ${loadMs}ms, $threads threads, beam $_beam, ${result.language}',
             result.text,
           ),
         );
@@ -153,7 +162,8 @@ class _SpeedTestScreenState extends State<SpeedTestScreen> {
           ),
         );
       } finally {
-        engine.dispose();
+        // The next model loads only after this one has left memory.
+        await engine.dispose();
       }
     } on LiveException catch (error) {
       _add(_Result(model.name, error.message, '', error: true));

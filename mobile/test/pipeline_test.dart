@@ -18,7 +18,7 @@ class FakeModel implements Transcriber {
   FakeModel(this.texts);
 
   final List<String> texts;
-  final calls = <({int samples, List<String> languages, String prompt})>[];
+  final calls = <({int samples, List<String> languages, String prompt, int threads})>[];
   Completer<void>? gate;
   bool aborted = false;
 
@@ -30,7 +30,7 @@ class FakeModel implements Transcriber {
     int threads = 6,
     int beamSize = 1,
   }) async {
-    calls.add((samples: pcm.length, languages: languages, prompt: prompt));
+    calls.add((samples: pcm.length, languages: languages, prompt: prompt, threads: threads));
     await gate?.future;
     if (aborted) throw const WhisperCancelled();
     return Transcription(texts[calls.length - 1], 'pt');
@@ -53,6 +53,7 @@ class FakeLive implements LiveTranscriber {
   final _finishing = <int, Completer<String>>{};
   String text = '';
   Completer<void>? gate;
+  Completer<void>? gone;
   bool disposed = false;
 
   void say(int session, String text) => _partials.add((session: session, text: text));
@@ -83,7 +84,23 @@ class FakeLive implements LiveTranscriber {
   }
 
   @override
-  void dispose() => disposed = true;
+  Future<void> dispose() {
+    disposed = true;
+    return gone?.future ?? Future.value();
+  }
+}
+
+/// Holds each write until [gate] completes.
+class GatedHistory extends HistoryStore {
+  GatedHistory(super.dir);
+
+  Completer<void>? gate;
+
+  @override
+  Future<void> add(HistoryItem item) async {
+    await super.add(item);
+    await gate?.future;
+  }
 }
 
 final whisperModel = modelById('ggml-large-v3-turbo-q8_0.bin')! as WhisperModel;
@@ -99,7 +116,7 @@ Float32List tone(double seconds, {bool loud = true}) {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late Directory dir;
-  late HistoryStore history;
+  late GatedHistory history;
   late FakeModel model;
   late Pipeline pipeline;
   late SettingsStore settings;
@@ -120,7 +137,7 @@ void main() {
     await settings.update(settings.settings.copyWith(model: whisperModel.file));
     dictionary = DictionaryStore(dir);
     await dictionary.load();
-    history = HistoryStore(dir);
+    history = GatedHistory(dir);
     await history.load();
     loads = 0;
     live = FakeLive();
@@ -236,6 +253,101 @@ void main() {
     expect((await pipeline.finish(5, tone(0.2)))['text'], 'De novo.');
   });
 
+  final cancelled = throwsA(
+    isA<PlatformException>().having((error) => error.code, 'code', 'cancelled'),
+  );
+
+  test('a cancel during the History write takes the text out again', () async {
+    model = FakeModel(['Não era isso.']);
+    history.gate = Completer();
+    pipeline.begin(40);
+    stream(40, tone(2));
+    final finishing = pipeline.finish(40, tone(0.2));
+    finishing.ignore();
+    await pumpEventQueue();
+    expect(history.items, hasLength(1));
+    pipeline.cancel();
+    history.gate!.complete();
+    await expectLater(finishing, cancelled);
+    expect(history.items, isEmpty);
+    final reloaded = HistoryStore(dir);
+    await reloaded.load();
+    expect(reloaded.items, isEmpty);
+  });
+
+  test('a cancel before the bubble takes the result removes it from History', () async {
+    model = FakeModel(['Primeiro.', 'Segundo.', 'Terceiro.']);
+    pipeline.listen();
+    Future<void> dictate(int session) async {
+      pipeline.begin(session);
+      stream(session, tone(2));
+      await pipeline.finish(session, tone(0.2));
+    }
+
+    // The bubble cancelled before the reply reached it.
+    await dictate(41);
+    pipeline.cancel();
+    await pumpEventQueue();
+    expect(history.items, isEmpty);
+
+    // The bubble took the text, so a later cancel leaves it.
+    await dictate(42);
+    await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.handlePlatformMessage(
+      pipelineChannel.name,
+      pipelineChannel.codec.encodeMethodCall(
+        MethodCall('delivered', {'id': history.items.single.id, 'ok': true}),
+      ),
+      (_) {},
+    );
+    pipeline.cancel();
+    await pumpEventQueue();
+    expect(history.items.single.text, 'Segundo.');
+
+    // A cancel of the next dictation does not reach back to an older result.
+    await dictate(43);
+    pipeline.begin(44);
+    pipeline.cancel();
+    await pumpEventQueue();
+    expect(history.items.map((item) => item.text), ['Terceiro.', 'Segundo.']);
+  });
+
+  test('a recording keeps its Whisper model when the selection changes', () async {
+    model = FakeModel(['Primeira parte.', 'segunda parte.']);
+    pipeline.begin(45);
+    stream(45, Float32List.fromList([...tone(7), ...tone(1, loud: false)]));
+    await pumpEventQueue();
+    final folder = models.dirOf(nemotron)..createSync();
+    for (final file in nemotron.files) {
+      File('${folder.path}/${file.name}').writeAsStringSync('model');
+    }
+    await settings.update(settings.settings.copyWith(model: nemotron.id));
+    final result = await pipeline.finish(45, tone(3));
+    expect(result['text'], 'Primeira parte. segunda parte.');
+    expect(liveLoads, 0);
+  });
+
+  test('a phone that heats up while recording gets fewer threads for the next part', () async {
+    model = FakeModel(['Primeira parte.', 'segunda parte.']);
+    pipeline.begin(46);
+    stream(46, Float32List.fromList([...tone(7), ...tone(1, loud: false)]));
+    await pumpEventQueue();
+    pipeline.audio(46, tone(2), thermal: 3);
+    await pipeline.finish(46, tone(1));
+    expect(model.calls.map((call) => call.threads), [6, 3]);
+  });
+
+  test('a deleted Whisper model is freed when the bubble shows', () async {
+    var disposed = false;
+    model = _DisposeSpy(['Whisper.'], () => disposed = true);
+    pipeline.begin(47);
+    stream(47, tone(1));
+    await pipeline.finish(47, tone(0.1));
+    await models.delete(whisperModel);
+    pipeline.warm();
+    await pumpEventQueue();
+    expect(disposed, isTrue);
+  });
+
   test('audio for another session is ignored', () async {
     model = FakeModel(['Certo.']);
     pipeline.begin(6);
@@ -323,15 +435,78 @@ void main() {
       expect(live.disposed, isTrue);
     });
 
-    test('release frees the streaming model, but not during a dictation', () async {
+    test('suspend waits until the streaming model has left memory', () async {
       await useStreaming();
-      pipeline.begin(22);
+      pipeline.warm();
       await pumpEventQueue();
-      await pipeline.release();
-      expect(live.disposed, isFalse);
-      await pipeline.finish(22, Float32List(0));
-      await pipeline.release();
+      live.gone = Completer();
+      var ran = false;
+      final done = pipeline.suspend(() async {
+        ran = true;
+        // The bubble shows during the work: nothing loads until the work ends.
+        pipeline.warm();
+        await pumpEventQueue();
+        expect(liveLoads, 1);
+      });
+      await pumpEventQueue();
       expect(live.disposed, isTrue);
+      expect(ran, isFalse);
+      live.gone!.complete();
+      await done;
+      expect(ran, isTrue);
+      await pumpEventQueue();
+      expect(liveLoads, 2);
+    });
+
+    test('suspend frees Whisper too, but nothing during a dictation', () async {
+      var whisperDisposed = false;
+      model = _DisposeSpy(['Whisper.'], () => whisperDisposed = true);
+      pipeline.begin(22);
+      stream(22, tone(1));
+      await pipeline.finish(22, tone(0.1));
+      await pipeline.suspend(() async => expect(whisperDisposed, isTrue));
+
+      await useStreaming();
+      pipeline.begin(23);
+      await pumpEventQueue();
+      await pipeline.suspend(() async {});
+      expect(live.disposed, isFalse);
+      await pipeline.finish(23, Float32List(0));
+    });
+
+    test('a deleted streaming model is freed when asked', () async {
+      await useStreaming();
+      pipeline.warm();
+      await pumpEventQueue();
+      await models.delete(nemotron);
+      pipeline.warm();
+      await pumpEventQueue();
+      expect(live.disposed, isTrue);
+    });
+
+    test('a load that fails late does not free the engine of a later load', () async {
+      await useStreaming();
+      final first = liveLoaded = Completer();
+      pipeline.begin(24);
+      final finishing = pipeline.finish(24, Float32List(1600));
+      finishing.ignore();
+      pipeline.cancel();
+      // A switch to Whisper and back starts a second load, which succeeds.
+      await settings.update(settings.settings.copyWith(model: whisperModel.file));
+      pipeline.warm();
+      liveLoaded = null;
+      await settings.update(settings.settings.copyWith(model: nemotron.id));
+      pipeline.warm();
+      await pumpEventQueue();
+      expect(liveLoads, 2);
+      first.completeError(const LiveException('no memory'));
+      await expectLater(finishing, throwsA(isA<PlatformException>()));
+      await pumpEventQueue();
+      expect(live.disposed, isFalse);
+      pipeline.begin(25);
+      await pumpEventQueue();
+      expect(live.calls, ['start 25 auto']);
+      expect(liveLoads, 2);
     });
 
     test('a Whisper model is not loaded before the first tap', () async {

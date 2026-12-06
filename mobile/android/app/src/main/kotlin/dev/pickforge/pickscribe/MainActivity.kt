@@ -47,6 +47,7 @@ class MainActivity : FlutterActivity() {
                     "version" to packageManager.getPackageInfo(packageName, 0).versionName,
                 ),
             )
+            "thermal" -> result.success(thermalStatus())
             "requestMicrophone" -> {
                 // After two refusals Android stops asking, so the app settings page is the way.
                 if (shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO) ||

@@ -111,6 +111,15 @@ void main() {
       });
     });
 
+    test('a kept file that no longer passes its check is downloaded again', () async {
+      final streaming = model();
+      final folder = manager.dirOf(streaming)..createSync();
+      File('${folder.path}/a.txt').writeAsStringSync('wrong');
+      expect(await manager.download(streaming), isTrue);
+      expect(requested, ['a.txt', 'b.onnx']);
+      expect(File('${folder.path}/a.txt').readAsStringSync(), 'first');
+    });
+
     test('a file that fails its check never takes its final name', () async {
       final streaming = model(badHash: '0' * 64);
       expect(await manager.download(streaming), isFalse);

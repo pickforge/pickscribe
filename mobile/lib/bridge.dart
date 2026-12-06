@@ -18,6 +18,9 @@ class SystemBridge {
     );
   }
 
+  /// Android's thermal status, from 0 for a cool phone. Whisper uses fewer threads from 2 on.
+  Future<int> thermal() async => await _system.invokeMethod<int>('thermal') ?? 0;
+
   Future<void> requestMicrophone() => _system.invokeMethod<void>('requestMicrophone');
 
   Future<void> openAccessibilitySettings() =>

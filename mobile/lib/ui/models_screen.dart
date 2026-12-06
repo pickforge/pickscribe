@@ -234,6 +234,9 @@ class _Actions extends StatelessWidget {
         ],
       ),
     );
-    if (delete == true) await services.models.delete(model);
+    if (delete != true) return;
+    await services.models.delete(model);
+    // Frees the model if it was loaded.
+    services.pipeline.warm();
   }
 }

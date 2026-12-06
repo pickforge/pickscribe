@@ -210,8 +210,8 @@ class ModelManager extends ChangeNotifier {
 
   /// Downloads the files of [model] that are missing, and checks each one's SHA-256 before it
   /// takes its final name, so a partial or tampered download is never loaded. Files that
-  /// finished before an interrupted download are kept. Returns false when it failed or
-  /// stopped.
+  /// finished before an interrupted download are kept when they still pass the check.
+  /// Returns false when it failed or stopped.
   Future<bool> download(SpeechModel model) async {
     if (isDownloaded(model) || _progress.containsKey(model.id)) return true;
     final files = _files(model);
@@ -227,8 +227,11 @@ class ModelManager extends ChangeNotifier {
       var shown = 0.0;
       for (final (file, url, bytes, hash) in files) {
         if (await file.exists()) {
-          done += bytes;
-          continue;
+          if (await _hashOf(file) == hash) {
+            done += bytes;
+            continue;
+          }
+          await file.delete();
         }
         part = File('${file.path}.part');
         await _fetch(client, url, part, hash, (received) {
@@ -253,6 +256,14 @@ class ModelManager extends ChangeNotifier {
       _progress.remove(model.id);
       notifyListeners();
     }
+  }
+
+  static Future<String> _hashOf(File file) async {
+    final digest = _DigestSink();
+    final hasher = sha256.startChunkedConversion(digest);
+    await file.openRead().forEach(hasher.add);
+    hasher.close();
+    return digest.value.toString();
   }
 
   // Writes [url] to [part] and throws unless its SHA-256 is [hash].

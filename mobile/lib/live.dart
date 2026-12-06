@@ -23,7 +23,8 @@ abstract interface class LiveTranscriber {
 
   void cancel(int session);
 
-  void dispose();
+  /// Frees the model. Completes when its memory is free.
+  Future<void> dispose();
 }
 
 class LiveCancelled implements Exception {
@@ -59,6 +60,8 @@ class LiveEngine implements LiveTranscriber {
   final _loaded = Completer<void>();
   late SendPort _inbox;
   bool _exited = false;
+  bool _disposed = false;
+  final _gone = Completer<void>();
   final _partials = StreamController<LivePartial>.broadcast(sync: true);
   final _finishing = <int, Completer<String>>{};
 
@@ -107,21 +110,31 @@ class LiveEngine implements LiveTranscriber {
     _finishing.remove(session)?.completeError(const LiveCancelled());
   }
 
-  /// Frees the model. The isolate ends once it has handled the messages before this one.
+  /// Frees the model. The isolate ends once it has handled the messages before this one,
+  /// and its exit completes the result.
   @override
-  void dispose() {
-    // A finish after this point fails at once, since no reply can arrive.
+  Future<void> dispose() {
+    if (_disposed) return _gone.future;
+    _disposed = true;
+    // An isolate that already ended gets no message, and its exit is known.
+    if (!_exited) _inbox.send(('dispose',));
+    // A finish after this point fails at once, since its reply is dropped.
     _exited = true;
-    _inbox.send(('dispose',));
-    _replies.close();
     for (final done in _finishing.values) {
       done.completeError(const LiveCancelled());
     }
     _finishing.clear();
     _partials.close();
+    return _gone.future;
   }
 
   void _receive(Object? message) {
+    if (message == null) {
+      // The isolate ended, so the model's memory is free.
+      _replies.close();
+      _gone.complete();
+    }
+    if (_disposed) return;
     switch (message) {
       case SendPort inbox:
         _inbox = inbox;
