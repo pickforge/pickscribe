@@ -175,7 +175,11 @@ impl Session {
                     Err(_) => self.newest().cloned(),
                 };
                 self.preview = Some((end, text.unwrap_or_default()));
-                heard.map(drop)
+                // And it holds back no part or tail.
+                if let Err(err) = heard {
+                    eprintln!("pickscribe: preview failed: {err:#}");
+                }
+                return;
             }
         };
         match done {
@@ -237,7 +241,7 @@ impl Session {
         let (start, end) = (self.part_start, self.audio.len());
         let ahead = self.tail.take().filter(|tail| {
             tail.start == start
-                && !self.levels.has_speech(tail.end, end)
+                && self.wordless(tail.end, end)
                 && (tail.heard.is_some() || !self.texts.is_empty())
         });
         let heard = match ahead {
@@ -258,9 +262,7 @@ impl Session {
         let (end, heard) = match tail {
             // A tail transcribed in this same pause already holds the whole part, whether the
             // cut lies before or after the end of that tail.
-            Some(tail) if !self.levels.has_speech(tail.end.min(end), tail.end.max(end)) => {
-                (end, tail.heard)
-            }
+            Some(tail) if self.wordless(tail.end.min(end), tail.end.max(end)) => (end, tail.heard),
             // The cut lies inside what the tail heard, as when a part is cut for its length.
             // The tail ends in quiet, so the part ends there.
             Some(tail) if end < tail.end => (tail.end, tail.heard),
@@ -271,6 +273,12 @@ impl Session {
         self.preview = None;
         self.accept(heard);
         Ok(())
+    }
+
+    /// Whether samples `start` to `end` hold no word: quiet, or a click such as the key of the
+    /// stop tap. A tail that was heard before them still holds.
+    fn wordless(&self, start: usize, end: usize) -> bool {
+        self.levels.spoken(start, end) < MIN_SPOKEN
     }
 
     /// Transcribes the speech between `start` and `end`. Silent spans and clicks are skipped,
@@ -598,6 +606,19 @@ mod tests {
         assert_eq!(session.live_text(), "ahead");
         let mut ended = audio.clone();
         ended.extend(recording(&[(0.3, false)]));
+        let assembly = session.finish(&ended, &engine).unwrap();
+        assert_eq!(assembly.text, "ahead");
+        assert_eq!(engine.calls().len(), 1);
+    }
+
+    #[test]
+    fn a_click_after_the_pause_keeps_the_tail_transcribed_ahead_of_time() {
+        let audio = recording(&[(1.0, false), (2.0, true), (0.5, false)]);
+        let engine = Script::new(&["ahead", "late"]);
+        let mut session = Session::new(&[]);
+        drive(&mut session, &audio, &engine);
+        let mut ended = audio.clone();
+        ended.extend(recording(&[(0.03, true), (0.02, false)]));
         let assembly = session.finish(&ended, &engine).unwrap();
         assert_eq!(assembly.text, "ahead");
         assert_eq!(engine.calls().len(), 1);
