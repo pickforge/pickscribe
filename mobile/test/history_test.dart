@@ -66,21 +66,8 @@ void main() {
     await store.load();
     for (var i = 1; i <= 3; i++) {
       await store.add(_item('$i', i * 100));
-      await store.markDelivered('$i', true);
     }
     expect((await reload()).items.map((item) => item.id), ['3', '2']);
-  });
-
-  test('an item that is removed before the bubble took it pushes out no older one', () async {
-    final store = HistoryStore(dir, limit: 2);
-    await store.load();
-    for (var i = 1; i <= 2; i++) {
-      await store.add(_item('$i', i * 100));
-      await store.markDelivered('$i', true);
-    }
-    await store.add(_item('3', 300));
-    await store.remove('3');
-    expect((await reload()).items.map((item) => item.id), ['2', '1']);
   });
 
   test('skips lines that do not parse', () async {

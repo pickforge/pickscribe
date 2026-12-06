@@ -289,15 +289,38 @@ class DictationService : AccessibilityService(), Bubble.Actions {
     private fun deliver(result: Map<*, *>?) {
         val text = result?.get("text") as? String
         val id = result?.get("id") as? String
-        val saved = result?.get("saved") != false
         if (text.isNullOrBlank()) {
             say(R.string.nothing_heard)
         } else {
-            val inserted = TextInserter.insert(this, field, text)
-            if (!inserted) say(if (saved) R.string.paste_failed else R.string.paste_failed_unsaved)
-            if (id != null) pipeline.invokeMethod("delivered", mapOf("id" to id, "ok" to inserted))
+            keep(id, TextInserter.insert(this, field, text))
         }
         finish()
+    }
+
+    // History takes the text only now, so a cancelled dictation is never stored. The answer
+    // says whether History kept it.
+    private fun keep(id: String?, inserted: Boolean) {
+        val mine = session
+        val report = { saved: Boolean ->
+            if (!inserted && mine == session && state == State.IDLE) {
+                say(if (saved) R.string.paste_failed else R.string.paste_failed_unsaved)
+            }
+        }
+        if (id == null) {
+            report(false)
+            return
+        }
+        pipeline.invokeMethod(
+            "delivered",
+            mapOf("id" to id, "ok" to inserted),
+            object : MethodChannel.Result {
+                override fun success(result: Any?) = report(result == true)
+
+                override fun error(code: String, message: String?, details: Any?) = report(false)
+
+                override fun notImplemented() = report(false)
+            },
+        )
     }
 
     private fun finish() {

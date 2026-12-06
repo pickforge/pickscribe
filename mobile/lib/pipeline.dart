@@ -53,8 +53,8 @@ class Pipeline {
   int _cancelledThrough = 0;
   int _cancels = 0;
 
-  // The History id of a result that the bubble has not taken yet.
-  String? _kept;
+  // A result that the bubble has not taken yet. History gets it when the bubble has.
+  HistoryItem? _staged;
 
   Future<LiveTranscriber>? _live;
   String? _livePath;
@@ -94,9 +94,7 @@ class Pipeline {
         cancel();
         return null;
       case 'delivered':
-        _kept = null;
-        await history.markDelivered(args!['id'] as String, args['ok'] as bool);
-        return null;
+        return delivered(args!['id'] as String, args['ok'] as bool);
       default:
         throw MissingPluginException(call.method);
     }
@@ -141,13 +139,17 @@ class Pipeline {
   /// Completes when no dictation is in progress and the models that [_tidy] frees have left
   /// memory: every model during [suspend].
   Future<void> settled() async {
-    do {
+    while (true) {
       while (_busy) {
         await (_idle ??= Completer()).future;
       }
       _tidy();
-      await Future.wait([_liveGone, _queue]);
-    } while (_busy);
+      final live = _liveGone;
+      final queue = _queue;
+      await Future.wait([live, queue]);
+      // A dictation that began and ended meanwhile left new work to wait for.
+      if (!_busy && identical(live, _liveGone) && identical(queue, _queue)) return;
+    }
   }
 
   bool get _busy => _recording != null || _dictation != null;
@@ -166,8 +168,7 @@ class Pipeline {
   /// Starts recording [session] and loads the model while the user speaks. [thermal] is
   /// Android's thermal status, which lowers the Whisper thread count on a hot phone.
   void begin(int session, {int thermal = 0}) {
-    // A result that the bubble did not take before this dictation stays in History.
-    _kept = null;
+    _staged = null;
     final model = _currentModel();
     if (model is StreamingModel) {
       _recording = null;
@@ -203,8 +204,8 @@ class Pipeline {
     if (cut != null) _addPart(recording, cut);
   }
 
-  /// Adds the last audio of [session], waits for every part, applies the dictionary, and adds
-  /// the text to History. Returns the History id and the text.
+  /// Adds the last audio of [session], waits for every part, and applies the dictionary.
+  /// Returns the text and the id to pass to [delivered], which adds it to History.
   Future<Map<String, Object>> finish(
     int session,
     Float32List pcm, {
@@ -249,9 +250,9 @@ class Pipeline {
     return _keep(transcript, audioMs, app, cancels);
   }
 
-  /// Applies the dictionary to [transcript] and adds it to History, unless a cancel came
-  /// after the stop tap, when [cancels] was read. A cancel that comes during the write takes
-  /// the text out of History again.
+  /// Applies the dictionary to [transcript] and holds the result for the bubble, unless a
+  /// cancel came after the stop tap, when [cancels] was read. History gets the text in
+  /// [delivered], so a dictation that is cancelled before the bubble takes it is never stored.
   Future<Map<String, Object>> _keep(
     String transcript,
     int audioMs,
@@ -270,20 +271,24 @@ class Pipeline {
       audioMs: audioMs,
       app: app,
     );
-    var saved = true;
+    _staged = item;
+    return {'id': item.id, 'text': text};
+  }
+
+  /// Adds the result [id] to History, now that the bubble took it. [ok] is false when the
+  /// text could not be inserted. Returns false when History could not keep it.
+  Future<bool> delivered(String id, bool ok) async {
+    final item = _staged;
+    if (item == null || item.id != id) return false;
+    _staged = null;
     try {
-      await history.add(item);
+      await history.add(item.copyWith(delivered: ok));
     } on FileSystemException {
-      // A full disk must not cost the dictation, so the text still goes to the field. The
-      // bubble must not say that History kept it.
-      saved = false;
+      // A full disk must not cost the dictation: the text went to the field or the
+      // clipboard. The bubble must not say that History kept it.
+      return false;
     }
-    if (cancels != _cancels) {
-      await _forget(item.id);
-      throw _cancelled();
-    }
-    _kept = item.id;
-    return {'id': item.id, 'text': text, if (!saved) 'saved': false};
+    return true;
   }
 
   /// Drops the recording, every transcription that started before now, and a result that
@@ -296,20 +301,8 @@ class Pipeline {
     _cancelledThrough = _jobs;
     _cancels++;
     _model?.abort();
-    final kept = _kept;
-    _kept = null;
-    if (kept != null) _forget(kept).ignore();
+    _staged = null;
     _tidy();
-  }
-
-  // A cancelled dictation must not stay in History.
-  Future<void> _forget(String id) async {
-    try {
-      await history.remove(id);
-    } on FileSystemException {
-      // The list no longer shows the item. The file keeps its line until the disk has room
-      // for the next rewrite.
-    }
   }
 
   /// Queues the part of [recording] from its last cut to [end]. Silent parts and scraps under
@@ -417,8 +410,13 @@ class Pipeline {
     final live = _live;
     if (live != null && _livePath == dir) return live;
     final liveGone = _freeLive();
-    final loading = _live = Future.wait([whisperGone, liveGone])
-        .then((_) => _loadLive(dir))
+    late final Future<LiveTranscriber> loading;
+    loading = _live = Future.wait([whisperGone, liveGone])
+        .then((_) {
+          // A load that was freed while it waited does not start.
+          if (!identical(_live, loading)) throw const LiveCancelled();
+          return _loadLive(dir);
+        })
         .then((engine) {
           engine.partials.listen(_showPartial);
           return engine;

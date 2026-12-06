@@ -235,6 +235,8 @@ class _Actions extends StatelessWidget {
       ),
     );
     if (delete != true) return;
+    // A dictation in progress may still load these files.
+    await services.pipeline.settled();
     await services.models.delete(model);
     // Frees the model if it was loaded.
     services.pipeline.warm();

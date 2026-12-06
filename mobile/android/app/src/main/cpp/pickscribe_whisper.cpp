@@ -115,8 +115,8 @@ PS_API int32_t ps_supported() {
 // capacity is at least 70% of the highest. Android keeps the prime core and sometimes more
 // out of an accessibility service's set, and Whisper threads on little cores slow down the
 // whole decode. A CPU whose capacity cannot be read does not count, since it may be a little
-// core. When no capacity can be read, as on a CPU with equal cores, every CPU in the mask
-// counts. Returns 0 on error.
+// core. When no capacity can be read, half of the CPUs in the mask count, since some of them
+// may be little cores. Returns 0 on error.
 PS_API int32_t ps_big_cores() {
     cpu_set_t set;
     CPU_ZERO(&set);
@@ -128,7 +128,7 @@ PS_API int32_t ps_big_cores() {
         long capacity = 0;
         if (file >> capacity && capacity > 0) capacities.push_back(capacity);
     }
-    if (capacities.empty()) return CPU_COUNT(&set);
+    if (capacities.empty()) return (CPU_COUNT(&set) + 1) / 2;
     const long highest = *std::max_element(capacities.begin(), capacities.end());
     return static_cast<int32_t>(std::count_if(capacities.begin(), capacities.end(),
                                               [highest](long c) { return c * 10 >= highest * 7; }));

@@ -90,16 +90,16 @@ class FakeLive implements LiveTranscriber {
   }
 }
 
-/// Holds each write until [gate] completes.
-class GatedHistory extends HistoryStore {
-  GatedHistory(super.dir);
+/// Fails each write while [full], as a full disk does.
+class FullHistory extends HistoryStore {
+  FullHistory(super.dir);
 
-  Completer<void>? gate;
+  bool full = false;
 
   @override
-  Future<void> add(HistoryItem item) async {
-    await super.add(item);
-    await gate?.future;
+  Future<void> add(HistoryItem item) {
+    if (full) throw const FileSystemException('No space left on device');
+    return super.add(item);
   }
 }
 
@@ -116,7 +116,7 @@ Float32List tone(double seconds, {bool loud = true}) {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late Directory dir;
-  late GatedHistory history;
+  late FullHistory history;
   late FakeModel model;
   late Pipeline pipeline;
   late SettingsStore settings;
@@ -137,7 +137,7 @@ void main() {
     await settings.update(settings.settings.copyWith(model: whisperModel.file));
     dictionary = DictionaryStore(dir);
     await dictionary.load();
-    history = GatedHistory(dir);
+    history = FullHistory(dir);
     await history.load();
     loads = 0;
     live = FakeLive();
@@ -198,7 +198,36 @@ void main() {
     expect(result['text'], 'Olá mundo.');
     expect(model.calls, hasLength(1));
     expect(model.calls.single.languages, ['pt', 'en']);
+    // History gets the text when the bubble has taken it.
+    expect(history.items, isEmpty);
+    expect(await pipeline.delivered(result['id']! as String, true), isTrue);
     expect(history.items.single.text, 'Olá mundo.');
+    expect(history.items.single.delivered, isTrue);
+    // A second report of the same result adds nothing.
+    expect(await pipeline.delivered(result['id']! as String, true), isFalse);
+    expect(history.items, hasLength(1));
+  });
+
+  test('text that could not be inserted is kept and marked', () async {
+    model = FakeModel(['Sem campo.']);
+    pipeline.begin(50);
+    stream(50, tone(2));
+    final result = await pipeline.finish(50, tone(0.2));
+    expect(await pipeline.delivered(result['id']! as String, false), isTrue);
+    final reloaded = HistoryStore(dir);
+    await reloaded.load();
+    expect(reloaded.items.single.text, 'Sem campo.');
+    expect(reloaded.items.single.delivered, isFalse);
+  });
+
+  test('a full disk does not cost the dictation, and the bubble learns of it', () async {
+    model = FakeModel(['Disco cheio.']);
+    history.full = true;
+    pipeline.begin(51);
+    stream(51, tone(2));
+    final result = await pipeline.finish(51, tone(0.2));
+    expect(result['text'], 'Disco cheio.');
+    expect(await pipeline.delivered(result['id']! as String, true), isFalse);
   });
 
   test('a long dictation is transcribed in parts while recording', () async {
@@ -213,7 +242,6 @@ void main() {
     // The second part picks its own language and continues the first part's text.
     expect(model.calls[1].languages, ['pt', 'en']);
     expect(model.calls[1].prompt, contains('Primeira parte.'));
-    expect(history.items, hasLength(1));
   });
 
   test('a silent end after speech is not transcribed', () async {
@@ -257,24 +285,6 @@ void main() {
     isA<PlatformException>().having((error) => error.code, 'code', 'cancelled'),
   );
 
-  test('a cancel during the History write takes the text out again', () async {
-    model = FakeModel(['Não era isso.']);
-    history.gate = Completer();
-    pipeline.begin(40);
-    stream(40, tone(2));
-    final finishing = pipeline.finish(40, tone(0.2));
-    finishing.ignore();
-    await pumpEventQueue();
-    expect(history.items, hasLength(1));
-    pipeline.cancel();
-    history.gate!.complete();
-    await expectLater(finishing, cancelled);
-    expect(history.items, isEmpty);
-    final reloaded = HistoryStore(dir);
-    await reloaded.load();
-    expect(reloaded.items, isEmpty);
-  });
-
   test('a decode that ends well after a cancel is still dropped', () async {
     model = _NoAbort(['Tarde demais.'])..gate = Completer();
     pipeline.begin(48);
@@ -290,40 +300,46 @@ void main() {
     expect(history.items, isEmpty);
   });
 
-  test('a cancel before the bubble takes the result removes it from History', () async {
+  test('a result that the bubble does not take never reaches History', () async {
     model = FakeModel(['Primeiro.', 'Segundo.', 'Terceiro.']);
     pipeline.listen();
-    Future<void> dictate(int session) async {
+    Future<String> dictate(int session) async {
       pipeline.begin(session);
       stream(session, tone(2));
-      await pipeline.finish(session, tone(0.2));
+      return (await pipeline.finish(session, tone(0.2)))['id']! as String;
     }
 
-    // The bubble cancelled before the reply reached it.
-    await dictate(41);
+    Future<Object?> deliver(String id) {
+      final answer = Completer<Object?>();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.handlePlatformMessage(
+        pipelineChannel.name,
+        pipelineChannel.codec.encodeMethodCall(MethodCall('delivered', {'id': id, 'ok': true})),
+        (reply) => answer.complete(pipelineChannel.codec.decodeEnvelope(reply!)),
+      );
+      return answer.future;
+    }
+
+    // The bubble cancelled before the reply reached it. A late report changes nothing.
+    final first = await dictate(41);
     pipeline.cancel();
-    await pumpEventQueue();
+    expect(await deliver(first), isFalse);
     expect(history.items, isEmpty);
 
     // The bubble took the text, so a later cancel leaves it.
-    await dictate(42);
-    await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.handlePlatformMessage(
-      pipelineChannel.name,
-      pipelineChannel.codec.encodeMethodCall(
-        MethodCall('delivered', {'id': history.items.single.id, 'ok': true}),
-      ),
-      (_) {},
-    );
+    expect(await deliver(await dictate(42)), isTrue);
     pipeline.cancel();
     await pumpEventQueue();
     expect(history.items.single.text, 'Segundo.');
 
-    // A cancel of the next dictation does not reach back to an older result.
-    await dictate(43);
+    // A result that was never taken is dropped when the next dictation begins.
+    final third = await dictate(43);
     pipeline.begin(44);
     pipeline.cancel();
-    await pumpEventQueue();
-    expect(history.items.map((item) => item.text), ['Terceiro.', 'Segundo.']);
+    expect(await deliver(third), isFalse);
+    expect(history.items.single.text, 'Segundo.');
+    final reloaded = HistoryStore(dir);
+    await reloaded.load();
+    expect(reloaded.items.single.text, 'Segundo.');
   });
 
   test('a recording keeps its Whisper model when the selection changes', () async {
@@ -406,6 +422,7 @@ void main() {
       final result = await pipeline.finish(10, tone(0.1), app: 'chat');
       expect(result['text'], 'Olá Pickforge.');
       expect(live.calls.last, 'finish 10');
+      await pipeline.delivered(result['id']! as String, true);
       expect(history.items.single.text, 'Olá Pickforge.');
       expect(history.items.single.transcript, 'Olá Bitforge.');
       expect(history.items.single.audioMs, 1100);
@@ -597,6 +614,53 @@ void main() {
       live.gone!.complete();
       expect((await pipeline.finish(30, tone(0.1)))['text'], 'De novo.');
       expect(loads, 2);
+    });
+
+    test('a warm-up that was freed while it waited loads nothing', () async {
+      model = FakeModel(['Whisper.']);
+      await useStreaming();
+      pipeline.warm();
+      await pumpEventQueue();
+      expect(liveLoads, 1);
+      // The engine takes time to leave, so the next warm-up waits for it.
+      live.gone = Completer();
+      await settings.update(settings.settings.copyWith(model: whisperModel.file));
+      pipeline.warm();
+      await settings.update(settings.settings.copyWith(model: nemotron.id));
+      pipeline.warm();
+      // A switch back to Whisper comes before the engine has gone.
+      await settings.update(settings.settings.copyWith(model: whisperModel.file));
+      pipeline.warm();
+      live.gone!.complete();
+      await pumpEventQueue();
+      expect(liveLoads, 1);
+      pipeline.begin(33);
+      stream(33, tone(1));
+      expect((await pipeline.finish(33, tone(0.1)))['text'], 'Whisper.');
+    });
+
+    test('settled waits for a dictation that began and was cancelled meanwhile', () async {
+      await useStreaming();
+      final work = Completer<void>();
+      final done = pipeline.suspend(() => work.future);
+      await pumpEventQueue();
+      pipeline.begin(34);
+      var settled = false;
+      pipeline.settled().then((_) => settled = true).ignore();
+      await pumpEventQueue();
+      // A second dictation loads again, and its engine takes time to leave.
+      pipeline.cancel();
+      live.gone = Completer();
+      pipeline.begin(35);
+      pipeline.cancel();
+      await pumpEventQueue();
+      expect(live.disposed, isTrue);
+      expect(settled, isFalse);
+      live.gone!.complete();
+      await pumpEventQueue();
+      expect(settled, isTrue);
+      work.complete();
+      await done;
     });
 
     test('a deleted streaming model is freed when asked', () async {

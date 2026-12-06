@@ -108,10 +108,12 @@ class HistoryStore extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Adds [item] without dropping an older one: [markDelivered] applies the limit, so a
-  /// dictation that is cancelled before the bubble takes it pushes nothing out.
   Future<void> add(HistoryItem item) async {
     _items.insert(0, item);
+    if (_items.length > limit) {
+      _items.removeRange(limit, _items.length);
+      return _rewrite();
+    }
     notifyListeners();
     // A new line after a cut-short one keeps that line from spoiling this item.
     final line = '${_torn ? '\n' : ''}${jsonEncode(item.toJson())}\n';
@@ -128,7 +130,6 @@ class HistoryStore extends ChangeNotifier {
     final index = _items.indexWhere((item) => item.id == id);
     if (index < 0) return Future.value();
     _items[index] = _items[index].copyWith(delivered: delivered);
-    if (_items.length > limit) _items.removeRange(limit, _items.length);
     return _rewrite();
   }
 

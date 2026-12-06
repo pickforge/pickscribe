@@ -89,6 +89,7 @@ class _SpeedTestScreenState extends State<SpeedTestScreen> {
               bigCores: bigCores(),
               thermal: await services.system.bridge.thermal(),
             );
+            if (!mounted) return;
             await _runWhisper(manager.fileOf(model).path, model, audio, name, languages, threads);
           case StreamingModel():
             await _runLive(manager.dirOf(model).path, model, audio, name, languages);
