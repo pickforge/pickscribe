@@ -179,6 +179,7 @@ fn daemon() -> Result<()> {
     let controller = Controller {
         config,
         transcriber,
+        turn: Arc::default(),
         ui,
         level: level.clone(),
         hub,

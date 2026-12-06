@@ -74,13 +74,15 @@ impl Transcriber {
             Some(language) => language,
             None => self.pick_language(state, pcm)?,
         };
+        // Not `set_initial_prompt`, which never frees its copy of the text.
+        let prompt = self.context.tokenize(prompt, prompt.len() + 1)?;
         let mut params = FullParams::new(SamplingStrategy::BeamSearch {
             beam_size: 5,
             patience: -1.0,
         });
         params.set_language(Some(language));
         if !prompt.is_empty() {
-            params.set_initial_prompt(prompt);
+            params.set_tokens(&prompt);
         }
         params.set_n_threads(self.threads as i32);
         params.set_no_context(true);

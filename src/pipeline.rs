@@ -1,6 +1,6 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::audio::{self, Level, Recorder, SAMPLE_RATE};
@@ -61,6 +61,8 @@ impl Outcome {
 pub struct Controller {
     pub config: Config,
     pub transcriber: Arc<Transcriber>,
+    /// Held by the worker of one recording at a time, until the transcriber forgot it.
+    pub turn: Arc<Mutex<()>>,
     pub ui: async_channel::Sender<UiEvent>,
     pub level: Level,
     pub hub: Arc<Hub>,
@@ -147,6 +149,7 @@ impl Controller {
                 let corrections = dictionary.clone();
                 let worker = live::Worker::start(
                     Arc::clone(&self.transcriber),
+                    Arc::clone(&self.turn),
                     Session::new(&dictionary.terms()),
                     move |from| captured.since(from),
                     move |text| {
@@ -183,6 +186,11 @@ impl Controller {
         // First, so the worker starts no preview that the last transcription would wait for.
         worker.quiet();
         let pcm = recorder.finish();
+        // Read again, so a correction added while recording still applies to this dictation.
+        let dictionary = Dictionary::load().unwrap_or_else(|err| {
+            eprintln!("pickscribe: {err:#}");
+            dictionary
+        });
         let focus = output::Focus::capture();
         self.show(UiEvent::Thinking { raw });
         self.hub.set_state(State::Thinking, raw);

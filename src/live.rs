@@ -10,13 +10,16 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 
 use crate::audio::SAMPLE_RATE;
-use crate::pauses::SpeechLevels;
+use crate::pauses::{FRAME, SpeechLevels};
 use crate::transcribe::{Transcript, vocabulary_prompt};
 
 /// How often the worker looks for new audio while it has nothing to do.
 const POLL: Duration = Duration::from_millis(50);
-/// Speech shorter than this is a scrap, not worth a part of its own.
-const MIN_SPAN: usize = SAMPLE_RATE as usize / 4;
+/// A sound with less speech than this is a click, not a word, and is not transcribed.
+const MIN_SPOKEN: usize = 4 * FRAME;
+/// After a transcription failed, the next one waits for this much new audio, and for twice as
+/// much after each further failure, up to eight seconds.
+const RETRY_AFTER: usize = SAMPLE_RATE as usize;
 /// The end of the text so far that each part gets as context.
 const CONTEXT_CHARS: usize = 200;
 /// While the user speaks with no pause, the part so far is transcribed again for the capsule
@@ -99,9 +102,10 @@ pub struct Session {
     preview: Option<(usize, String)>,
     /// The language guess in use, and the audio it came from.
     language: Option<(Trust, String)>,
-    /// Set after a transcription failed. The work then waits for the stop tap, which tries
-    /// the audio left once more.
-    paused: bool,
+    /// The failures in a row, and the audio that must be there before the next try. The stop
+    /// tap tries the audio left at once.
+    failures: u32,
+    retry_at: usize,
 }
 
 impl Session {
@@ -117,7 +121,8 @@ impl Session {
             tail: None,
             preview: None,
             language: None,
-            paused: false,
+            failures: 0,
+            retry_at: 0,
         }
     }
 
@@ -132,7 +137,7 @@ impl Session {
 
     /// What to transcribe next, if anything, while the recording runs.
     pub fn next_job(&self) -> Option<Job> {
-        if self.paused {
+        if self.levels.measured() < self.retry_at {
             return None;
         }
         if let Some(end) = self.levels.cut(self.part_start) {
@@ -151,40 +156,36 @@ impl Session {
         due.then_some(Job::Preview { end })
     }
 
-    /// Runs a job. A failed part or tail loses no audio: the work waits for the stop tap.
+    /// Runs a job. A failed job loses no audio: it is tried again after more audio came, or
+    /// at the stop tap.
     pub fn run(&mut self, job: Job, engine: &impl Engine) {
-        match job {
-            Job::Part { end } => {
-                if let Err(err) = self.part(end, engine) {
-                    self.pause(&err);
-                }
-            }
+        let done = match job {
+            Job::Part { end } => self.part(end, engine),
             Job::Tail { end } => {
                 let start = self.part_start;
-                match self.transcribe(start, end, Use::Text, engine) {
-                    Ok(heard) => self.tail = Some(Tail { start, end, heard }),
-                    Err(err) => self.pause(&err),
-                }
+                self.transcribe(start, end, Use::Text, engine)
+                    .map(|heard| self.tail = Some(Tail { start, end, heard }))
             }
             Job::Preview { end } => {
                 let start = self.part_start.max(end.saturating_sub(PREVIEW_MAX));
-                // A preview is only shown, so a failed one keeps the text before it and the
-                // dictation goes on.
-                let text = match self.transcribe(start, end, Use::Preview, engine) {
-                    Ok(heard) => heard.map(|heard| heard.text).unwrap_or_default(),
-                    Err(err) => {
-                        eprintln!("pickscribe: preview failed: {err:#}");
-                        self.newest().cloned().unwrap_or_default()
-                    }
+                let heard = self.transcribe(start, end, Use::Preview, engine);
+                // A preview is only shown, so a failed one keeps the text before it.
+                let text = match &heard {
+                    Ok(heard) => heard.as_ref().map(|heard| heard.text.clone()),
+                    Err(_) => self.newest().cloned(),
                 };
-                self.preview = Some((end, text));
+                self.preview = Some((end, text.unwrap_or_default()));
+                heard.map(drop)
+            }
+        };
+        match done {
+            Ok(()) => self.failures = 0,
+            Err(err) => {
+                eprintln!("pickscribe: transcription failed, it is tried again: {err:#}");
+                self.retry_at = self.levels.measured() + (RETRY_AFTER << self.failures.min(3));
+                self.failures += 1;
             }
         }
-    }
-
-    fn pause(&mut self, err: &anyhow::Error) {
-        eprintln!("pickscribe: transcription failed, the rest waits for the stop: {err:#}");
-        self.paused = true;
     }
 
     /// Runs a job when no one watches the capsule. A preview changes only what the capsule
@@ -219,7 +220,7 @@ impl Session {
             self.extend(rest);
         }
         self.levels.add_rest(&self.audio);
-        // The worker may be behind, or paused after a failure, so the audio left is still cut
+        // The worker may be behind, or may wait after a failure, so the audio left is still cut
         // into parts.
         while let Some(end) = self.levels.cut(self.part_start) {
             self.part(end, engine)?;
@@ -260,7 +261,7 @@ impl Session {
         Ok(())
     }
 
-    /// Transcribes the speech between `start` and `end`. Silent spans and scraps are skipped,
+    /// Transcribes the speech between `start` and `end`. Silent spans and clicks are skipped,
     /// except a last one that would leave the recording with no text at all.
     fn transcribe(
         &mut self,
@@ -269,15 +270,13 @@ impl Session {
         used: Use,
         engine: &impl Engine,
     ) -> Result<Option<Transcript>> {
-        let (from, to) = match self.levels.speech(start, end) {
-            Some((from, to)) if to - from >= MIN_SPAN => (from, to),
-            _ if used == Use::LastText && self.texts.is_empty() && end > start => (start, end),
+        let span = self.levels.speech(start, end).unwrap_or((start, start));
+        let spoken = self.levels.spoken(span.0, span.1);
+        let (from, to) = match used {
+            _ if spoken >= MIN_SPOKEN => span,
+            Use::LastText if self.texts.is_empty() && end > start => (start, end),
             _ => return Ok(None),
         };
-        let spoken = self
-            .levels
-            .voiced(from, to)
-            .map_or(0, |(first, last)| last - first);
         let trust = match used {
             Use::Preview => Trust::Preview,
             _ if spoken >= LANGUAGE_MIN => Trust::LongText,
@@ -306,9 +305,11 @@ impl Session {
             return;
         };
         self.parts += 1;
-        if !heard.text.is_empty() {
-            self.texts.push(heard.text);
+        // Text with no letter or digit is a noise that Whisper wrote as punctuation.
+        if !heard.text.chars().any(char::is_alphanumeric) {
+            return;
         }
+        self.texts.push(heard.text);
         for word in heard.doubtful {
             if !self.doubtful.iter().any(|w| w.eq_ignore_ascii_case(&word)) {
                 self.doubtful.push(word);
@@ -349,6 +350,12 @@ struct Control {
 }
 
 impl Control {
+    /// Whether a job may still start. The worker asks after it chose the job, so a stop tap
+    /// or a cancel that came before this answer starts nothing.
+    fn open(&self) -> bool {
+        !self.stopping.load(Ordering::SeqCst) && !self.cancelled.load(Ordering::SeqCst)
+    }
+
     fn close(&self) {
         *self.showing.lock().unwrap_or_else(PoisonError::into_inner) = false;
     }
@@ -371,9 +378,11 @@ pub struct Worker {
 
 impl Worker {
     /// `source` returns the 16 kHz samples recorded from an index on, and `show` gets the
-    /// text so far after each transcription.
+    /// text so far after each transcription. `turn` gives one recording at a time the
+    /// engine: the next one waits until the engine forgot this one.
     pub fn start<E: Engine>(
         engine: Arc<E>,
+        turn: Arc<Mutex<()>>,
         session: Session,
         source: impl FnMut(usize) -> Vec<f32> + Send + 'static,
         show: impl Fn(String) + Send + 'static,
@@ -387,11 +396,12 @@ impl Worker {
         let (finished, done) = mpsc::channel();
         let shared = Arc::clone(&control);
         std::thread::spawn(move || {
+            let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
+            // Runs after the text is handed over, and also when the work panics.
+            let _forget = Forget(&*engine);
             let result = work(&*engine, session, source, show, &shared, &stopped);
             // No one waits for the result of a cancelled recording.
             let _ = finished.send(result);
-            // The text is handed over, so the engine keeps nothing of this recording.
-            engine.forget();
         });
         Self {
             control,
@@ -417,6 +427,15 @@ impl Worker {
             Ok(Err(err)) => Err(err),
             Err(_) => Err(anyhow!("transcription worker panicked")),
         }
+    }
+}
+
+/// Makes the engine forget a recording when its worker ends.
+struct Forget<'a, E: Engine>(&'a E);
+
+impl<E: Engine> Drop for Forget<'_, E> {
+    fn drop(&mut self) {
+        self.0.forget();
     }
 }
 
@@ -453,8 +472,7 @@ fn work<E: Engine>(
         }
         let fresh = source(session.len());
         session.extend(&fresh);
-        let stopping = control.stopping.load(Ordering::SeqCst);
-        if let Some(job) = session.next_job().filter(|_| !stopping) {
+        if let Some(job) = session.next_job().filter(|_| control.open()) {
             session.run(job, engine);
             control.show(|| show(session.live_text()));
             continue;
@@ -683,12 +701,14 @@ mod tests {
         assert_eq!(session.live_text(), "ahead");
     }
 
-    /// Fails the first call and answers the rest.
-    struct FailsOnce(Mutex<bool>);
+    /// Counts the calls. Fails the first and answers the rest.
+    struct FailsOnce(Mutex<usize>);
 
     impl Engine for FailsOnce {
         fn transcribe(&self, _: &[f32], _: &str, _: Option<&str>) -> Result<Transcript> {
-            if !std::mem::replace(&mut *self.0.lock().unwrap(), true) {
+            let mut calls = self.0.lock().unwrap();
+            *calls += 1;
+            if *calls == 1 {
                 return Err(anyhow!("no memory"));
             }
             Ok(Transcript {
@@ -702,7 +722,7 @@ mod tests {
     #[test]
     fn a_failed_preview_does_not_end_the_dictation() {
         let audio = recording(&[(6.0, true)]);
-        let engine = FailsOnce(Mutex::new(false));
+        let engine = FailsOnce(Mutex::default());
         let mut session = Session::new(&[]);
         let mut seen = Vec::new();
         for chunk in audio.chunks(1_600) {
@@ -760,35 +780,84 @@ mod tests {
     }
 
     #[test]
-    fn audio_that_waits_at_the_stop_tap_is_still_cut_into_parts() {
-        let audio = recording(&[(40.0, true), (1.0, false), (5.0, true)]);
-        let engine = Script::new(&["one", "two", "three"]);
-        let assembly = Session::new(&[]).finish(&audio, &engine).unwrap();
-        assert_eq!(assembly.text, "one two three");
-        assert_eq!(assembly.parts, 3);
-        let longest = 25 * SAMPLE_RATE as usize;
-        assert!(engine.calls().iter().all(|call| call.0 <= longest));
+    fn two_short_phrases_with_a_gap_do_not_pick_the_language() {
+        let audio = recording(&[
+            (0.5, false),
+            (1.8, true),
+            (0.45, false),
+            (1.8, true),
+            (3.0, false),
+            (5.0, true),
+            (1.0, false),
+        ]);
+        // The tail is transcribed in the gap, and again after the second phrase.
+        let engine = Script::new(&["early", "one", "two"]);
+        let assembly = replay(&engine, &[], &audio).unwrap();
+        assert_eq!(assembly.text, "one two");
+        let calls = engine.calls();
+        assert!(calls[1].0 >= LANGUAGE_MIN);
+        let languages: Vec<_> = calls.into_iter().map(|call| call.1).collect();
+        assert_eq!(languages, [None, Some("pt".to_string()), None]);
     }
 
     #[test]
-    fn a_failed_part_waits_for_the_stop_tap_and_loses_no_audio() {
-        let audio = recording(&[(5.0, true), (1.0, false), (2.0, true), (0.3, false)]);
-        let engine = FailsOnce(Mutex::new(false));
+    fn a_short_last_word_is_kept_and_a_click_is_not() {
+        for (last, text) in [(0.16, "one two"), (0.06, "one")] {
+            let audio = recording(&[(5.0, true), (1.0, false), (last, true)]);
+            let engine = Script::new(&["one", "two"]);
+            assert_eq!(replay(&engine, &[], &audio).unwrap().text, text);
+        }
+    }
+
+    #[test]
+    fn a_noise_that_comes_out_as_punctuation_adds_nothing() {
+        let audio = recording(&[(5.0, true), (1.0, false), (0.3, true), (0.4, false)]);
+        let engine = Script::new(&["One.", " ."]);
+        let assembly = replay(&engine, &[], &audio).unwrap();
+        assert_eq!(assembly.text, "One.");
+        assert_eq!(assembly.doubtful, ["One.?"]);
+        assert_eq!(assembly.parts, 2);
+    }
+
+    #[test]
+    fn audio_that_waits_at_the_stop_tap_is_still_cut_into_parts() {
+        let audio = recording(&[(40.0, true), (1.0, false), (5.0, true)]);
+        let engine = Script::new(&[]);
+        let assembly = Session::new(&[]).finish(&audio, &engine).unwrap();
+        let lengths: Vec<_> = engine.calls().into_iter().map(|call| call.0).collect();
+        assert_eq!(assembly.parts, lengths.len());
+        let longest = 25 * SAMPLE_RATE as usize;
+        assert!(lengths.iter().all(|length| *length <= longest));
+        // Every part is heard: only quiet from the one pause may be left out.
+        let heard: usize = lengths.iter().sum();
+        assert!(heard >= audio.len() - SAMPLE_RATE as usize, "{lengths:?}");
+    }
+
+    #[test]
+    fn a_failed_part_is_tried_again_while_the_recording_runs() {
+        let audio = recording(&[
+            (5.0, true),
+            (1.0, false),
+            (5.0, true),
+            (1.0, false),
+            (2.0, true),
+            (0.5, false),
+        ]);
+        let engine = FailsOnce(Mutex::default());
         let mut session = Session::new(&[]);
-        let mut jobs = 0;
         for chunk in audio.chunks(1_600) {
             session.extend(chunk);
             while let Some(job) = session.next_job() {
                 session.run_unseen(job, &engine);
-                jobs += usize::from(!matches!(job, Job::Preview { .. }));
             }
         }
-        // The tail in the first pause fails, and nothing more is tried before the stop tap.
-        assert_eq!(jobs, 1);
-        assert_eq!(session.live_text(), "");
+        // The tail in the first pause failed. The next try got its audio, and the work went on.
+        assert_eq!(session.live_text(), "heard heard heard");
+        let calls = *engine.0.lock().unwrap();
         let assembly = session.finish(&audio, &engine).unwrap();
-        assert_eq!(assembly.text, "heard heard");
-        assert_eq!(assembly.parts, 2);
+        assert_eq!(assembly.text, "heard heard heard");
+        assert_eq!(assembly.parts, 3);
+        assert_eq!(*engine.0.lock().unwrap(), calls);
     }
 
     /// Fails every call.
@@ -798,6 +867,26 @@ mod tests {
         fn transcribe(&self, _: &[f32], _: &str, _: Option<&str>) -> Result<Transcript> {
             Err(anyhow!("no memory"))
         }
+    }
+
+    #[test]
+    fn after_a_failure_the_next_try_waits_for_more_audio_each_time() {
+        let audio = recording(&[(5.0, true), (5.0, false)]);
+        let mut session = Session::new(&[]);
+        let mut tries = Vec::new();
+        for chunk in audio.chunks(1_600) {
+            session.extend(chunk);
+            while let Some(job) = session.next_job() {
+                if !matches!(job, Job::Preview { .. }) {
+                    tries.push(session.len());
+                }
+                session.run_unseen(job, &Broken);
+            }
+        }
+        let waits: Vec<_> = tries.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        assert_eq!(waits.len(), 2);
+        assert!((16_000..=17_600).contains(&waits[0]), "{waits:?}");
+        assert!((32_000..=33_600).contains(&waits[1]), "{waits:?}");
     }
 
     #[test]
@@ -841,6 +930,7 @@ mod tests {
         let (shown, live) = mpsc::channel();
         let worker = Worker::start(
             engine,
+            Arc::default(),
             Session::new(&[]),
             move |from| audio.get(from..).unwrap_or_default().to_vec(),
             move |text| shown.send(text).unwrap(),
@@ -864,6 +954,7 @@ mod tests {
         let source = audio.clone();
         let worker = Worker::start(
             engine,
+            Arc::default(),
             Session::new(&[]),
             move |from| source.get(from..).unwrap_or_default().to_vec(),
             move |text| shown.send(text).unwrap(),
@@ -885,6 +976,7 @@ mod tests {
         let source = audio.clone();
         let worker = Worker::start(
             Arc::clone(&engine),
+            Arc::default(),
             Session::new(&[]),
             move |from| source.get(from..).unwrap_or_default().to_vec(),
             move |text| shown.send(text).unwrap(),
@@ -908,6 +1000,7 @@ mod tests {
         let source = audio.clone();
         let worker = Worker::start(
             Arc::clone(&engine),
+            Arc::default(),
             Session::new(&[]),
             move |from| {
                 // The worker reads the microphone while the stop tap comes.
@@ -926,11 +1019,16 @@ mod tests {
         assert!(live.try_recv().is_err());
     }
 
-    /// Tells the test when it is asked to forget.
-    struct Forgetful(Mutex<Sender<()>>);
+    /// Tells the test when it is asked to forget, and whether the turn was still held then.
+    struct Forgetful {
+        turn: Arc<Mutex<()>>,
+        forgot: Mutex<Sender<bool>>,
+        panics: bool,
+    }
 
     impl Engine for Forgetful {
         fn transcribe(&self, _: &[f32], _: &str, language: Option<&str>) -> Result<Transcript> {
+            assert!(!self.panics, "the engine broke");
             Ok(Transcript {
                 text: "heard".into(),
                 doubtful: Vec::new(),
@@ -939,29 +1037,56 @@ mod tests {
         }
 
         fn forget(&self) {
-            self.0.lock().unwrap().send(()).unwrap();
+            let held = self.turn.try_lock().is_err();
+            self.forgot.lock().unwrap().send(held).unwrap();
         }
     }
 
     #[test]
-    fn the_engine_forgets_a_recording_after_the_stop_tap_and_after_a_cancel() {
+    fn the_engine_forgets_a_recording_before_the_next_one_may_use_it() {
         let audio = recording(&[(1.0, false), (2.0, true), (0.5, false)]);
-        for cancel in [false, true] {
+        for (cancel, panics) in [(false, false), (true, false), (false, true)] {
+            let turn = Arc::<Mutex<()>>::default();
             let (forgot, forgotten) = mpsc::channel();
             let source = audio.clone();
             let worker = Worker::start(
-                Arc::new(Forgetful(Mutex::new(forgot))),
+                Arc::new(Forgetful {
+                    turn: Arc::clone(&turn),
+                    forgot: Mutex::new(forgot),
+                    panics,
+                }),
+                turn,
                 Session::new(&[]),
                 move |from| source.get(from..).unwrap_or_default().to_vec(),
                 |_| {},
             );
-            assert!(forgotten.try_recv().is_err());
             if cancel {
                 drop(worker);
             } else {
-                assert_eq!(worker.finish(audio.clone()).unwrap().text, "heard");
+                let heard = worker.finish(audio.clone()).map(|assembly| assembly.text);
+                assert_eq!(heard.ok(), (!panics).then(|| "heard".to_string()));
             }
-            forgotten.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(forgotten.recv_timeout(Duration::from_secs(2)).unwrap());
         }
+    }
+
+    #[test]
+    fn a_recording_waits_for_its_turn_with_the_engine() {
+        let audio = recording(&[(1.0, false), (2.0, true), (0.5, false)]);
+        let engine = Arc::new(Script::new(&["hello"]));
+        let turn = Arc::<Mutex<()>>::default();
+        let earlier = turn.lock().unwrap();
+        let source = audio.clone();
+        let worker = Worker::start(
+            Arc::clone(&engine),
+            Arc::clone(&turn),
+            Session::new(&[]),
+            move |from| source.get(from..).unwrap_or_default().to_vec(),
+            |_| {},
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(engine.calls().is_empty());
+        drop(earlier);
+        assert_eq!(worker.finish(audio).unwrap().text, "hello");
     }
 }
