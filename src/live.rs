@@ -23,10 +23,11 @@ const CONTEXT_CHARS: usize = 200;
 /// While the user speaks with no pause, the part so far is transcribed again for the capsule
 /// after this much new audio.
 const PREVIEW_EVERY: usize = 5 * SAMPLE_RATE as usize / 2;
-/// A longer part is not previewed, since that work would delay the stop tap.
+/// A preview covers at most the last seconds of a part, so its work never delays the stop
+/// tap by much.
 const PREVIEW_MAX: usize = 12 * SAMPLE_RATE as usize;
-/// The language is kept from the first transcription of at least this much speech. A guess
-/// from less audio is too often wrong to hold for the whole recording.
+/// The language of a part with at least this much speech holds for the rest of the
+/// recording. A guess from less audio is too often wrong for that.
 const LANGUAGE_MIN: usize = 4 * SAMPLE_RATE as usize;
 
 /// Speech to text, behind a trait so the parts logic runs in tests without a model.
@@ -54,6 +55,26 @@ pub enum Job {
     Preview { end: usize },
 }
 
+/// What a transcription is for.
+#[derive(Clone, Copy, PartialEq)]
+enum Use {
+    /// Text of the recording.
+    Text,
+    /// The last text of the recording.
+    LastText,
+    /// Text that is only shown.
+    Preview,
+}
+
+/// How far a language guess can be trusted, by the audio it came from. A guess is replaced
+/// only by one from better audio, so short phrases do not change language between them.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Trust {
+    Preview,
+    ShortText,
+    LongText,
+}
+
 /// A tail transcribed ahead of time. It is only right while no speech follows `end`.
 struct Tail {
     start: usize,
@@ -74,9 +95,8 @@ pub struct Session {
     tail: Option<Tail>,
     /// Where the last preview ended, and its text.
     preview: Option<(usize, String)>,
-    /// Detected on the first long enough transcription and reused for the rest of the
-    /// recording.
-    language: Option<String>,
+    /// The language guess in use, and the audio it came from.
+    language: Option<(Trust, String)>,
 }
 
 impl Session {
@@ -118,9 +138,7 @@ impl Session {
             .preview
             .as_ref()
             .map_or(since, |(end, _)| since.max(*end));
-        let due = end.saturating_sub(shown) >= PREVIEW_EVERY
-            && end - self.part_start <= PREVIEW_MAX
-            && self.levels.has_speech(shown, end);
+        let due = end.saturating_sub(shown) >= PREVIEW_EVERY && self.levels.has_speech(shown, end);
         due.then_some(Job::Preview { end })
     }
 
@@ -129,13 +147,23 @@ impl Session {
             Job::Part { end } => self.part(end, engine),
             Job::Tail { end } => {
                 let start = self.part_start;
-                let heard = self.transcribe(start, end, false, engine)?;
+                let heard = self.transcribe(start, end, Use::Text, engine)?;
                 self.tail = Some(Tail { start, end, heard });
                 Ok(())
             }
             Job::Preview { end } => {
-                let heard = self.transcribe(self.part_start, end, false, engine)?;
-                self.preview = Some((end, heard.map(|heard| heard.text).unwrap_or_default()));
+                let start = self.part_start.max(end.saturating_sub(PREVIEW_MAX));
+                // A preview is only shown, so a failed one keeps the text before it and the
+                // dictation goes on.
+                let text = match self.transcribe(start, end, Use::Preview, engine) {
+                    Ok(heard) => heard.map(|heard| heard.text).unwrap_or_default(),
+                    Err(err) => {
+                        eprintln!("pickscribe: preview failed: {err:#}");
+                        let shown = self.preview.take();
+                        shown.map(|(_, text)| text).unwrap_or_default()
+                    }
+                };
+                self.preview = Some((end, text));
                 Ok(())
             }
         }
@@ -178,7 +206,7 @@ impl Session {
         });
         let heard = match ahead {
             Some(tail) => tail.heard,
-            None => self.transcribe(start, end, true, engine)?,
+            None => self.transcribe(start, end, Use::LastText, engine)?,
         };
         self.accept(heard);
         Ok(Assembly {
@@ -198,7 +226,7 @@ impl Session {
         });
         let heard = match ahead {
             Some(tail) => tail.heard,
-            None => self.transcribe(start, end, false, engine)?,
+            None => self.transcribe(start, end, Use::Text, engine)?,
         };
         self.accept(heard);
         Ok(())
@@ -210,18 +238,25 @@ impl Session {
         &mut self,
         start: usize,
         end: usize,
-        last: bool,
+        used: Use,
         engine: &impl Engine,
     ) -> Result<Option<Transcript>> {
         let (from, to) = match self.levels.speech(start, end) {
             Some((from, to)) if to - from >= MIN_SPAN => (from, to),
-            _ if last && self.texts.is_empty() && end > start => (start, end),
+            _ if used == Use::LastText && self.texts.is_empty() && end > start => (start, end),
             _ => return Ok(None),
         };
+        let trust = match used {
+            Use::Preview => Trust::Preview,
+            _ if to - from >= LANGUAGE_MIN => Trust::LongText,
+            _ => Trust::ShortText,
+        };
         let prompt = self.prompt();
-        let heard = engine.transcribe(&self.audio[from..to], &prompt, self.language.as_deref())?;
-        if self.language.is_none() && (last || to - from >= LANGUAGE_MIN) {
-            self.language = Some(heard.language.clone());
+        let known = self.language.as_ref().filter(|(held, _)| *held >= trust);
+        let known = known.map(|(_, language)| language.as_str());
+        let heard = engine.transcribe(&self.audio[from..to], &prompt, known)?;
+        if known.is_none() {
+            self.language = Some((trust, heard.language.clone()));
         }
         Ok(Some(heard))
     }
@@ -522,7 +557,7 @@ mod tests {
     }
 
     #[test]
-    fn a_long_part_is_no_longer_previewed() {
+    fn a_long_part_is_previewed_by_its_last_seconds() {
         let audio = recording(&[(16.0, true)]);
         let engine = Script::new(&[]);
         let mut session = Session::new(&[]);
@@ -533,13 +568,72 @@ mod tests {
             }
         }
         let calls = engine.calls();
-        assert_eq!(calls.len(), 4);
-        assert!(calls.iter().all(|call| call.0 <= PREVIEW_MAX));
-        // The first preview is too short to trust its guess, so the second one picks the
-        // language again, and that choice holds.
+        assert_eq!(calls.len(), 6);
+        assert!(calls[..4].iter().all(|call| call.0 < PREVIEW_MAX));
+        assert!(calls[4..].iter().all(|call| call.0 == PREVIEW_MAX));
+        // Previews share one guess, but the text never trusts it.
         assert_eq!(calls[0].1, None);
-        assert_eq!(calls[1].1, None);
-        assert_eq!(calls[2].1.as_deref(), Some("pt"));
+        assert!(
+            calls[1..]
+                .iter()
+                .all(|call| call.1.as_deref() == Some("pt"))
+        );
+        session.finish(&audio, &engine).unwrap();
+        assert_eq!(engine.calls()[6].1, None);
+    }
+
+    #[test]
+    fn short_phrases_keep_one_language_until_a_long_part_picks_it_again() {
+        let audio = recording(&[
+            (0.5, false),
+            (2.0, true),
+            (3.0, false),
+            (2.0, true),
+            (3.0, false),
+            (5.0, true),
+            (1.0, false),
+            (2.0, true),
+            (0.3, false),
+        ]);
+        let engine = Script::new(&["one", "two", "three", "four"]);
+        let assembly = replay(&engine, &[], &audio).unwrap();
+        assert_eq!(assembly.text, "one two three four");
+        let languages: Vec<_> = engine.calls().into_iter().map(|call| call.1).collect();
+        let pt = Some("pt".to_string());
+        assert_eq!(languages, [None, pt.clone(), None, pt]);
+    }
+
+    /// Fails the first call and answers the rest.
+    struct FailsOnce(Mutex<bool>);
+
+    impl Engine for FailsOnce {
+        fn transcribe(&self, _: &[f32], _: &str, _: Option<&str>) -> Result<Transcript> {
+            if !std::mem::replace(&mut *self.0.lock().unwrap(), true) {
+                return Err(anyhow!("no memory"));
+            }
+            Ok(Transcript {
+                text: "heard".into(),
+                doubtful: Vec::new(),
+                language: "pt".into(),
+            })
+        }
+    }
+
+    #[test]
+    fn a_failed_preview_does_not_end_the_dictation() {
+        let audio = recording(&[(6.0, true)]);
+        let engine = FailsOnce(Mutex::new(false));
+        let mut session = Session::new(&[]);
+        let mut seen = Vec::new();
+        for chunk in audio.chunks(1_600) {
+            session.extend(chunk);
+            while let Some(job) = session.next_job() {
+                session.run(job, &engine).unwrap();
+                seen.push(session.live_text());
+            }
+        }
+        assert_eq!(seen, ["", "heard"]);
+        assert_eq!(session.finish(&audio, &engine).unwrap().text, "heard");
     }
 
     #[test]
