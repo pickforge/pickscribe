@@ -191,9 +191,10 @@ impl Session {
     fn part(&mut self, end: usize, engine: &impl Engine) -> Result<()> {
         let start = std::mem::replace(&mut self.part_start, end);
         self.preview = None;
-        // A tail transcribed in this same pause already holds the whole part.
+        // A tail transcribed in this same pause already holds the whole part, whether the cut
+        // lies before or after the end of that tail.
         let ahead = self.tail.take().filter(|tail| {
-            tail.start == start && tail.end >= end && !self.levels.has_speech(end, tail.end)
+            tail.start == start && !self.levels.has_speech(tail.end.min(end), tail.end.max(end))
         });
         let heard = match ahead {
             Some(tail) => tail.heard,
@@ -553,7 +554,19 @@ mod tests {
         assert_eq!(engine.calls().len(), 1);
     }
 
-    /// Blocks inside the first call until the test lets it finish.
+    #[test]
+    fn a_tail_from_before_the_cut_serves_as_the_part() {
+        let audio = recording(&[(2.0, true), (3.0, false)]);
+        let engine = Script::new(&["short", "never"]);
+        let mut session = Session::new(&[]);
+        drive(&mut session, &audio, &engine);
+        assert!(session.part_start > 4 * SAMPLE_RATE as usize);
+        let assembly = session.finish(&audio, &engine).unwrap();
+        assert_eq!(assembly.text, "short");
+        assert_eq!(engine.calls().len(), 1);
+    }
+
+    /// Blocks inside each call until the test lets it finish.
     struct Gate {
         entered: Mutex<Sender<()>>,
         release: Mutex<Receiver<()>>,
@@ -591,6 +604,32 @@ mod tests {
         drop(worker);
         release.send(()).unwrap();
         assert!(live.recv_timeout(Duration::from_millis(300)).is_err());
+    }
+
+    #[test]
+    fn a_stop_tap_during_a_part_keeps_its_text_and_shows_nothing_more() {
+        let (entered, started) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let engine = Arc::new(Gate {
+            entered: Mutex::new(entered),
+            release: Mutex::new(wait),
+        });
+        let audio = recording(&[(5.0, true), (1.0, false)]);
+        let (shown, live) = mpsc::channel();
+        let source = audio.clone();
+        let worker = Worker::start(
+            engine,
+            Session::new(&[]),
+            move |from| source.get(from..).unwrap_or_default().to_vec(),
+            move |text| shown.send(text).unwrap(),
+        );
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        worker.quiet();
+        release.send(()).unwrap();
+        let assembly = worker.finish(audio).unwrap();
+        assert_eq!(assembly.text, "late");
+        assert_eq!(assembly.parts, 1);
+        assert!(live.try_recv().is_err());
     }
 
     #[test]

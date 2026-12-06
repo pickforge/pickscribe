@@ -238,6 +238,8 @@ fn build(app: &gtk::Application, events: async_channel::Receiver<UiEvent>, level
     live.add_css_class("live");
     // The newest words matter most, so a long text loses its start.
     live.set_ellipsize(gtk::pango::EllipsizeMode::Start);
+    // The waveform is drawn at the left in every locale, so the text keeps its side.
+    live.set_direction(gtk::TextDirection::Ltr);
     let overlay = gtk::Overlay::new();
     overlay.set_child(Some(&area));
     overlay.add_overlay(&label);
@@ -324,7 +326,11 @@ fn apply(widgets: &Widgets, event: UiEvent) {
         view.notice_id
     };
     match event {
-        UiEvent::Hidden => widgets.window.set_visible(false),
+        UiEvent::Hidden => {
+            widgets.window.set_visible(false);
+            // A hidden capsule holds no text.
+            clear_text(widgets);
+        }
         UiEvent::Notice(text) => {
             clear_text(widgets);
             widgets.label.set_text(&text);

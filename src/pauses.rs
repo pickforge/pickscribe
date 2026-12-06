@@ -45,6 +45,17 @@ impl SpeechLevels {
     /// two are too close to tell apart, as in loud noise or a recording with no pause. A quiet
     /// recording with no contrast is all silence so far.
     pub fn threshold(&self) -> Option<f32> {
+        self.above_quiet(12.0)
+    }
+
+    /// The loudness below which audio is left out of what Whisper hears. It is lower than
+    /// `threshold`, so a soft last phrase is kept even over a noisy room: a cut in the wrong
+    /// place costs little, but trimmed speech is lost text.
+    fn floor(&self) -> Option<f32> {
+        self.above_quiet(6.0)
+    }
+
+    fn above_quiet(&self, margin: f32) -> Option<f32> {
         if self.levels.len() < 33 {
             return None;
         }
@@ -55,7 +66,7 @@ impl SpeechLevels {
         if loud - quiet < 15.0 {
             return (loud < SILENCE).then_some(SILENCE);
         }
-        Some((quiet + 12.0).min(loud - 10.0))
+        Some((quiet + margin).min(loud - 10.0))
     }
 
     /// Where to end the part that starts at sample `start`, or `None` to keep listening. A
@@ -89,7 +100,7 @@ impl SpeechLevels {
     /// The speech in samples `start` to `end`, with a little quiet kept around it, or `None`
     /// when that span is silent. Without a clear threshold, the whole span counts as speech.
     pub fn speech(&self, start: usize, end: usize) -> Option<(usize, usize)> {
-        let Some(threshold) = self.threshold() else {
+        let Some(threshold) = self.floor() else {
             return Some((start, end));
         };
         let last = (end / FRAME).min(self.levels.len());
@@ -119,7 +130,7 @@ impl SpeechLevels {
         if from >= to {
             return false;
         }
-        self.threshold()
+        self.floor()
             .is_none_or(|threshold| self.levels[from..to].iter().any(|l| *l >= threshold))
     }
 
@@ -255,6 +266,36 @@ mod tests {
         assert_eq!(levels.speech(6 * SAMPLE_RATE as usize, audio.len()), None);
         assert!(levels.has_speech(0, audio.len()));
         assert!(!levels.has_speech(6 * SAMPLE_RATE as usize, audio.len()));
+    }
+
+    #[test]
+    fn a_soft_phrase_over_a_noisy_room_still_counts_as_speech() {
+        // Noise near -45 dB, speech near -20 dB, then a closing phrase near -36 dB.
+        let rate = SAMPLE_RATE as usize;
+        let mut seed: u32 = 7;
+        let mut noise = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.02
+        };
+        let tone =
+            |i: usize, peak: f32| peak * (std::f32::consts::TAU * 220.0 * i as f32 / RATE).sin();
+        let mut audio = Vec::new();
+        audio.extend((0..rate).map(|_| noise()));
+        audio.extend((0..3 * rate).map(|i| tone(i, 0.14) + noise()));
+        audio.extend((0..rate).map(|_| noise()));
+        audio.extend((0..rate).map(|i| tone(i, 0.022) + noise()));
+        audio.extend((0..rate / 2).map(|_| noise()));
+        let levels = measure(&audio);
+        let soft = 5 * rate..6 * rate;
+        assert!(levels.has_speech(soft.start, soft.end));
+        let (_, to) = levels.speech(0, audio.len()).unwrap();
+        assert!(
+            to >= soft.end,
+            "the soft phrase was trimmed at {}",
+            seconds(to)
+        );
+        // The noise alone is still silence.
+        assert!(!levels.has_speech(4 * rate + 4_800, 5 * rate - 4_800));
     }
 
     #[test]

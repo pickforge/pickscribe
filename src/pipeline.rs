@@ -15,8 +15,8 @@ use crate::review;
 use crate::status::{Hub, State, Timings};
 use crate::transcribe::Transcriber;
 
-/// What the floating capsule shows. `Live` holds the text heard so far while recording; it
-/// never leaves the process.
+/// What the floating capsule shows. `Live` holds the end of the text heard so far while
+/// recording. It goes to the screen and nowhere else.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiEvent {
     Listening { raw: bool },
@@ -144,12 +144,13 @@ impl Controller {
                 });
                 let captured = recorder.captured();
                 let ui = self.ui.clone();
+                let corrections = dictionary.clone();
                 let worker = live::Worker::start(
                     Arc::clone(&self.transcriber),
                     Session::new(&dictionary.terms()),
                     move |from| captured.since(from),
                     move |text| {
-                        let _ = ui.send_blocking(UiEvent::Live(text));
+                        let _ = ui.send_blocking(UiEvent::Live(live_end(&corrections, &text)));
                     },
                 );
                 Some(Recording {
@@ -184,7 +185,7 @@ impl Controller {
         let focus = output::Focus::capture();
         self.show(UiEvent::Thinking { raw });
         self.hub.set_state(State::Thinking, raw);
-        let outcome = match self.heard(worker, &pcm) {
+        let outcome = match self.heard(worker, pcm) {
             Ok(heard) => self.process(heard, &dictionary, raw, stopped, &focus, &lock),
             Err(notice) => Outcome::notice(notice),
         };
@@ -196,16 +197,17 @@ impl Controller {
     }
 
     /// Waits for the part in progress and the tail, after the speech checks.
-    fn heard(&self, worker: live::Worker, pcm: &[f32]) -> Result<Heard, &'static str> {
-        if pcm.len() < MIN_SAMPLES || audio::peak_window_rms(pcm) < MIN_SPEECH_RMS {
+    fn heard(&self, worker: live::Worker, pcm: Vec<f32>) -> Result<Heard, &'static str> {
+        if pcm.len() < MIN_SAMPLES || audio::peak_window_rms(&pcm) < MIN_SPEECH_RMS {
             return Err(NO_SPEECH);
         }
+        let audio_ms = pcm.len() as u64 * 1000 / u64::from(SAMPLE_RATE);
         let started = Instant::now();
-        match worker.finish(pcm.to_vec()) {
+        match worker.finish(pcm) {
             Ok(assembly) if assembly.text.is_empty() => Err(NO_SPEECH),
             Ok(assembly) => Ok(Heard {
                 assembly,
-                audio_ms: pcm.len() as u64 * 1000 / u64::from(SAMPLE_RATE),
+                audio_ms,
                 transcribe_ms: millis(started.elapsed()),
             }),
             Err(err) => {
@@ -343,6 +345,18 @@ struct Heard {
     audio_ms: u64,
     /// Spent after the stop tap.
     transcribe_ms: u64,
+}
+
+/// The capsule shows only the end of the text, with the dictionary corrections the pasted
+/// text will have.
+fn live_end(dictionary: &Dictionary, text: &str) -> String {
+    const SHOWN_CHARS: usize = 240;
+    let skip = text.chars().count().saturating_sub(SHOWN_CHARS);
+    let start = text
+        .char_indices()
+        .nth(skip)
+        .map_or(text.len(), |(at, _)| at);
+    dictionary.apply(&text[start..])
 }
 
 fn discard_commands(commands: &Receiver<Command>) {
