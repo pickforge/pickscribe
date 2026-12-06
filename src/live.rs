@@ -20,6 +20,14 @@ const POLL: Duration = Duration::from_millis(50);
 const MIN_SPAN: usize = SAMPLE_RATE as usize / 4;
 /// The end of the text so far that each part gets as context.
 const CONTEXT_CHARS: usize = 200;
+/// While the user speaks with no pause, the part so far is transcribed again for the capsule
+/// after this much new audio.
+const PREVIEW_EVERY: usize = 5 * SAMPLE_RATE as usize / 2;
+/// A longer part is not previewed, since that work would delay the stop tap.
+const PREVIEW_MAX: usize = 12 * SAMPLE_RATE as usize;
+/// The language is kept from the first transcription of at least this much speech. A guess
+/// from less audio is too often wrong to hold for the whole recording.
+const LANGUAGE_MIN: usize = 4 * SAMPLE_RATE as usize;
 
 /// Speech to text, behind a trait so the parts logic runs in tests without a model.
 pub trait Engine: Send + Sync + 'static {
@@ -42,6 +50,8 @@ pub enum Job {
     Part { end: usize },
     /// The audio so far, transcribed while the user is quiet in case the stop tap comes next.
     Tail { end: usize },
+    /// The audio so far, transcribed while the user still speaks. Its text is only shown.
+    Preview { end: usize },
 }
 
 /// A tail transcribed ahead of time. It is only right while no speech follows `end`.
@@ -62,7 +72,10 @@ pub struct Session {
     doubtful: Vec<String>,
     parts: usize,
     tail: Option<Tail>,
-    /// Detected on the first transcription and reused for the rest of the recording.
+    /// Where the last preview ended, and its text.
+    preview: Option<(usize, String)>,
+    /// Detected on the first long enough transcription and reused for the rest of the
+    /// recording.
     language: Option<String>,
 }
 
@@ -77,6 +90,7 @@ impl Session {
             doubtful: Vec::new(),
             parts: 0,
             tail: None,
+            preview: None,
             language: None,
         }
     }
@@ -95,10 +109,19 @@ impl Session {
         if let Some(end) = self.levels.cut(self.part_start) {
             return Some(Job::Part { end });
         }
+        let end = self.levels.measured();
         let since = self.tail.as_ref().map_or(self.part_start, |tail| tail.end);
-        self.levels.settled(since).then(|| Job::Tail {
-            end: self.levels.measured(),
-        })
+        if self.levels.settled(since) {
+            return Some(Job::Tail { end });
+        }
+        let shown = self
+            .preview
+            .as_ref()
+            .map_or(since, |(end, _)| since.max(*end));
+        let due = end.saturating_sub(shown) >= PREVIEW_EVERY
+            && end - self.part_start <= PREVIEW_MAX
+            && self.levels.has_speech(shown, end);
+        due.then_some(Job::Preview { end })
     }
 
     pub fn run(&mut self, job: Job, engine: &impl Engine) -> Result<()> {
@@ -110,13 +133,35 @@ impl Session {
                 self.tail = Some(Tail { start, end, heard });
                 Ok(())
             }
+            Job::Preview { end } => {
+                let heard = self.transcribe(self.part_start, end, false, engine)?;
+                self.preview = Some((end, heard.map(|heard| heard.text).unwrap_or_default()));
+                Ok(())
+            }
         }
     }
 
-    /// The finished parts and the tail transcribed ahead of time, for the capsule.
+    /// Runs a job when no one watches the capsule. A preview changes only what the capsule
+    /// shows, never the text, so it is skipped.
+    fn run_unseen(&mut self, job: Job, engine: &impl Engine) -> Result<()> {
+        match job {
+            Job::Preview { end } => {
+                self.preview = Some((end, String::new()));
+                Ok(())
+            }
+            job => self.run(job, engine),
+        }
+    }
+
+    /// The finished parts and the newest text of the part in progress, for the capsule.
     pub fn live_text(&self) -> String {
-        let tail = self.tail.as_ref().and_then(|tail| tail.heard.as_ref());
-        join(self.texts.iter().chain(tail.map(|heard| &heard.text)))
+        let tail = self
+            .tail
+            .as_ref()
+            .and_then(|tail| Some((tail.end, &tail.heard.as_ref()?.text)));
+        let preview = self.preview.as_ref().map(|(end, text)| (*end, text));
+        let newest = tail.into_iter().chain(preview).max_by_key(|(end, _)| *end);
+        join(self.texts.iter().chain(newest.map(|(_, text)| text)))
     }
 
     /// Adds the rest of `recording`, the whole 16 kHz recording, and transcribes the tail
@@ -145,6 +190,7 @@ impl Session {
 
     fn part(&mut self, end: usize, engine: &impl Engine) -> Result<()> {
         let start = std::mem::replace(&mut self.part_start, end);
+        self.preview = None;
         // A tail transcribed in this same pause already holds the whole part.
         let ahead = self.tail.take().filter(|tail| {
             tail.start == start && tail.end >= end && !self.levels.has_speech(end, tail.end)
@@ -173,7 +219,7 @@ impl Session {
         };
         let prompt = self.prompt();
         let heard = engine.transcribe(&self.audio[from..to], &prompt, self.language.as_deref())?;
-        if self.language.is_none() {
+        if self.language.is_none() && (last || to - from >= LANGUAGE_MIN) {
             self.language = Some(heard.language.clone());
         }
         Ok(Some(heard))
@@ -212,13 +258,13 @@ fn join<'a>(texts: impl Iterator<Item = &'a String>) -> String {
 }
 
 /// Feeds a whole recording through the same parts as a live one, 100 ms at a time, as if the
-/// worker kept up with the microphone.
+/// worker kept up with the microphone. Previews are skipped.
 pub fn replay(engine: &impl Engine, glossary: &[&str], pcm: &[f32]) -> Result<Assembly> {
     let mut session = Session::new(glossary);
     for chunk in pcm.chunks(SAMPLE_RATE as usize / 10) {
         session.extend(chunk);
         while let Some(job) = session.next_job() {
-            session.run(job, engine)?;
+            session.run_unseen(job, engine)?;
         }
     }
     session.finish(pcm, engine)
@@ -386,7 +432,7 @@ mod tests {
         for chunk in audio[from..].chunks(1_600) {
             session.extend(chunk);
             while let Some(job) = session.next_job() {
-                session.run(job, engine).unwrap();
+                session.run_unseen(job, engine).unwrap();
             }
         }
     }
@@ -449,6 +495,50 @@ mod tests {
         let calls = engine.calls();
         assert_eq!(calls.len(), 2);
         assert!(calls[1].0 > calls[0].0);
+    }
+
+    #[test]
+    fn speech_with_no_pause_is_previewed_and_the_previews_never_reach_the_text() {
+        let audio = recording(&[(6.0, true)]);
+        let engine = Script::new(&["So far", "So far so", "So far so good."]);
+        let mut session = Session::new(&[]);
+        let mut seen = Vec::new();
+        for chunk in audio.chunks(1_600) {
+            session.extend(chunk);
+            while let Some(job) = session.next_job() {
+                assert!(matches!(job, Job::Preview { .. }));
+                session.run(job, &engine).unwrap();
+                seen.push(session.live_text());
+            }
+        }
+        assert_eq!(seen, ["So far", "So far so"]);
+        let assembly = session.finish(&audio, &engine).unwrap();
+        assert_eq!(assembly.text, "So far so good.");
+        assert_eq!(assembly.doubtful, ["So far so good.?"]);
+        assert_eq!(assembly.parts, 1);
+        let lengths: Vec<_> = engine.calls().into_iter().map(|call| call.0).collect();
+        assert_eq!(lengths, [41_280, 81_600, 96_000]);
+    }
+
+    #[test]
+    fn a_long_part_is_no_longer_previewed() {
+        let audio = recording(&[(16.0, true)]);
+        let engine = Script::new(&[]);
+        let mut session = Session::new(&[]);
+        for chunk in audio.chunks(1_600) {
+            session.extend(chunk);
+            while let Some(job) = session.next_job() {
+                session.run(job, &engine).unwrap();
+            }
+        }
+        let calls = engine.calls();
+        assert_eq!(calls.len(), 4);
+        assert!(calls.iter().all(|call| call.0 <= PREVIEW_MAX));
+        // The first preview is too short to trust its guess, so the second one picks the
+        // language again, and that choice holds.
+        assert_eq!(calls[0].1, None);
+        assert_eq!(calls[1].1, None);
+        assert_eq!(calls[2].1.as_deref(), Some("pt"));
     }
 
     #[test]
