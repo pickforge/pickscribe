@@ -21,6 +21,7 @@ import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.annotation.RequiresApi
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -100,7 +101,13 @@ class Bubble(
     // nearest edge once, before the service listens for changes to the settings.
     private fun migratePosition() {
         val (x, y) = prefs.legacyPosition ?: return
-        prefs.savePlacement(prefs.placement ?: nearestEdge(x, y))
+        // Android 11 alone counted those pixels from inside the system bars.
+        val (left, top) = if (Build.VERSION.SDK_INT == Build.VERSION_CODES.R) {
+            bars().let { it.left to it.top }
+        } else {
+            0 to 0
+        }
+        prefs.savePlacement(prefs.placement ?: nearestEdge(x + left, y + top))
     }
 
     private fun nearestEdge(x: Int, y: Int) = BubblePlacement.nearest(x, y, sizePx(), restArea())
@@ -113,9 +120,7 @@ class Bubble(
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return BubblePlacement.Area(margin, margin, screen.right - margin, screen.bottom - margin)
         }
-        val bars = windows.currentWindowMetrics.windowInsets.getInsetsIgnoringVisibility(
-            WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout(),
-        )
+        val bars = bars()
         return BubblePlacement.Area(
             left = screen.left + bars.left + margin,
             top = screen.top + bars.top + margin,
@@ -123,6 +128,11 @@ class Bubble(
             bottom = screen.bottom - bars.bottom - margin,
         )
     }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun bars() = windows.currentWindowMetrics.windowInsets.getInsetsIgnoringVisibility(
+        WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout(),
+    )
 
     // The screen in the pixels the overlay windows are placed in.
     private fun screen(): Rect {
@@ -152,10 +162,12 @@ class Bubble(
         settle?.cancel()
         if (!shown) return
         val (restX, restY) = restPosition()
-        if (x == restX && y == restY) return
+        // The window may still be where the last move left it, even when the slide has no way
+        // to go.
         params.x = x
         params.y = y
         windows.updateViewLayout(view, params)
+        if (x == restX && y == restY) return
         settle = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = SETTLE_MS
             interpolator = DecelerateInterpolator(2f)
@@ -429,9 +441,13 @@ class Bubble(
             WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
         PixelFormat.TRANSLUCENT,
     ).apply {
-        // Positions count from the corner of the screen on every Android version, not from
-        // below the status bar.
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) fitInsetsTypes = 0
+        // Positions count from the corner of the screen. Without the cutout mode, Android 14
+        // counts them from beside a camera cutout when the phone lies on its side.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            fitInsetsTypes = 0
+            layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        }
     }
 
     companion object {
