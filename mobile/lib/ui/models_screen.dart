@@ -21,18 +21,18 @@ class ModelsScreen extends StatelessWidget {
 }
 
 /// Downloads [model] and makes it the dictation model when none works yet.
-Future<void> downloadAndUse(Services services, WhisperModel model) async {
+Future<void> downloadAndUse(Services services, SpeechModel model) async {
   if (!await services.models.download(model)) return;
-  final current = modelByFile(services.settings.settings.model);
+  final current = modelById(services.settings.settings.model);
   if (current == null || !services.models.isDownloaded(current)) {
-    await services.settings.update(services.settings.settings.copyWith(model: model.file));
+    await services.settings.update(services.settings.settings.copyWith(model: model.id));
   }
 }
 
 class _ModelCard extends StatelessWidget {
   const _ModelCard({required this.model});
 
-  final WhisperModel model;
+  final SpeechModel model;
 
   @override
   Widget build(BuildContext context) {
@@ -44,7 +44,7 @@ class _ModelCard extends StatelessWidget {
         final downloaded = manager.isDownloaded(model);
         final progress = manager.progressOf(model);
         final error = manager.errorOf(model);
-        final selected = downloaded && services.settings.settings.model == model.file;
+        final selected = downloaded && services.settings.settings.model == model.id;
         return Padding(
           padding: const EdgeInsets.only(bottom: 10),
           child: Material(
@@ -57,7 +57,7 @@ class _ModelCard extends StatelessWidget {
             child: InkWell(
               onTap: downloaded && !selected
                   ? () => services.settings.update(
-                      services.settings.settings.copyWith(model: model.file),
+                      services.settings.settings.copyWith(model: model.id),
                     )
                   : null,
               child: Padding(
@@ -87,7 +87,7 @@ class _ModelDetails extends StatelessWidget {
     required this.error,
   });
 
-  final WhisperModel model;
+  final SpeechModel model;
   final bool downloaded;
   final bool selected;
   final double? progress;
@@ -135,7 +135,7 @@ class _ModelDetails extends StatelessWidget {
 class _ModelName extends StatelessWidget {
   const _ModelName({required this.model});
 
-  final WhisperModel model;
+  final SpeechModel model;
 
   @override
   Widget build(BuildContext context) {
@@ -187,7 +187,7 @@ class _DownloadProgress extends StatelessWidget {
 class _Actions extends StatelessWidget {
   const _Actions({required this.model, required this.downloaded, required this.downloading});
 
-  final WhisperModel model;
+  final SpeechModel model;
   final bool downloaded;
   final bool downloading;
 

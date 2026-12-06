@@ -28,9 +28,10 @@ PickScribe sends no telemetry or crash reports. Logs contain errors and timings 
 
 ## Android app
 
-The Android app in `mobile/` records and transcribes on the phone. Only model downloads from Hugging Face leave the phone, and they carry no audio or text. History, the dictionary, and settings stay in the app's private storage, and Android backups exclude them.
+The Android app in `mobile/` records and transcribes on the phone, and never saves audio. Only model downloads from Hugging Face reach the network, and they carry no audio or text. Whisper models come from [ggerganov/whisper.cpp](https://huggingface.co/ggerganov/whisper.cpp). NVIDIA Nemotron 3.5 ASR streaming comes from [csukuangfj2/sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11](https://huggingface.co/csukuangfj2/sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11), pinned to one commit, under the [OpenMDW-1.1](https://openmdw.ai/license/1-1/) license. Each file must match its SHA-256 before the app loads it. History, the dictionary, and settings stay in the app's private storage, and Android backups exclude them.
 
 - To insert text, the app puts it on the clipboard and pastes it. The text stays on the clipboard until something else replaces it, as on the desktop. Android does not let the app check later whether the clip is still its own, so it never clears the clipboard. The clip is marked sensitive, but Android does not enforce that mark. A keyboard's clipboard history or a cross-device clipboard sync, such as Link to Windows, may keep a copy.
+- With the streaming model, the text so far shows in a caption beside the bubble. Screenshots and screen recordings can capture it.
 - Logs hold app names, reasons, and timings, never text.
 
 ## Reporting a vulnerability

@@ -25,7 +25,7 @@ class TranscriptionSettings {
     this.beamSize = 1,
   });
 
-  /// The model file name, or null before one is chosen.
+  /// The model id: a Whisper file name or a streaming model id, or null before one is chosen.
   final String? model;
 
   /// Whisper picks the most likely of these for each dictation.

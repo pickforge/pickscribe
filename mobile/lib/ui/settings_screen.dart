@@ -22,7 +22,7 @@ class SettingsScreen extends StatelessWidget {
       builder: (context, _) {
         final system = services.system;
         final settings = services.settings.settings;
-        final model = modelByFile(settings.model);
+        final model = modelById(settings.model);
         final snoozed = system.bubble.snoozedUntil;
         final now = DateTime.now();
         return ListView(

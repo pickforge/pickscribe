@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../live.dart';
 import '../models.dart';
 import '../pipeline.dart';
 import '../services.dart';
@@ -70,38 +71,91 @@ class _SpeedTestScreenState extends State<SpeedTestScreen> {
   Future<void> _run(Float32List audio, String name) async {
     final services = ServicesScope.of(context);
     final languages = services.settings.settings.languages;
+    final manager = services.models;
     setState(() => _busy = true);
-    final seconds = audio.length / sampleRate;
-    for (final model in models.where(services.models.isDownloaded)) {
-      final clock = Stopwatch()..start();
-      try {
-        final whisper = await Whisper.load(services.models.fileOf(model).path);
-        final loadMs = clock.elapsedMilliseconds;
-        clock.reset();
-        try {
-          final result = await whisper.transcribe(
-            audio,
-            languages: languages,
-            threads: _threads,
-            beamSize: _beam,
-          );
-          final ms = clock.elapsedMilliseconds;
-          _add(
-            _Result(
-              '${model.name} · ${(ms / 1000).toStringAsFixed(1)} s',
-              '$name ${seconds.toStringAsFixed(1)} s, ${(ms / 1000 / seconds).toStringAsFixed(2)}× real time, '
-                  'load ${loadMs}ms, $_threads threads, beam $_beam, ${result.language}',
-              result.text,
-            ),
-          );
-        } finally {
-          whisper.dispose();
-        }
-      } on WhisperException catch (error) {
-        _add(_Result(model.name, error.message, '', error: true));
+    for (final model in models.where(manager.isDownloaded)) {
+      switch (model) {
+        case WhisperModel():
+          await _runWhisper(manager.fileOf(model).path, model, audio, name, languages);
+        case StreamingModel():
+          await _runLive(manager.dirOf(model).path, model, audio, name, languages);
       }
     }
     if (mounted) setState(() => _busy = false);
+  }
+
+  Future<void> _runWhisper(
+    String path,
+    WhisperModel model,
+    Float32List audio,
+    String name,
+    List<String> languages,
+  ) async {
+    final seconds = audio.length / sampleRate;
+    final clock = Stopwatch()..start();
+    try {
+      final whisper = await Whisper.load(path);
+      final loadMs = clock.elapsedMilliseconds;
+      clock.reset();
+      try {
+        final result = await whisper.transcribe(
+          audio,
+          languages: languages,
+          threads: _threads,
+          beamSize: _beam,
+        );
+        final ms = clock.elapsedMilliseconds;
+        _add(
+          _Result(
+            '${model.name} · ${(ms / 1000).toStringAsFixed(1)} s',
+            '$name ${seconds.toStringAsFixed(1)} s, ${(ms / 1000 / seconds).toStringAsFixed(2)}× real time, '
+                'load ${loadMs}ms, $_threads threads, beam $_beam, ${result.language}',
+            result.text,
+          ),
+        );
+      } finally {
+        whisper.dispose();
+      }
+    } on WhisperException catch (error) {
+      _add(_Result(model.name, error.message, '', error: true));
+    }
+  }
+
+  // Feeds the whole clip at once, so the time is the decode alone, not the speech.
+  Future<void> _runLive(
+    String path,
+    StreamingModel model,
+    Float32List audio,
+    String name,
+    List<String> languages,
+  ) async {
+    final seconds = audio.length / sampleRate;
+    final language = liveLanguage(languages);
+    final clock = Stopwatch()..start();
+    try {
+      final engine = await LiveEngine.load(path);
+      final loadMs = clock.elapsedMilliseconds;
+      clock.reset();
+      try {
+        engine
+          ..start(0, language)
+          ..audio(0, audio);
+        final text = await engine.finish(0);
+        final ms = clock.elapsedMilliseconds;
+        _add(
+          _Result(
+            '${model.name} · ${(ms / 1000).toStringAsFixed(1)} s',
+            '$name ${seconds.toStringAsFixed(1)} s, ${(ms / 1000 / seconds).toStringAsFixed(2)}× real time, '
+                'load ${loadMs}ms, $language',
+            text,
+          ),
+        );
+      } finally {
+        engine.dispose();
+      }
+    } on LiveException catch (error) {
+      _add(_Result(model.name, error.message, '', error: true));
+    }
   }
 
   void _add(_Result result) {

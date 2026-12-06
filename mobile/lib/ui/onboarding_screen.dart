@@ -24,7 +24,7 @@ class OnboardingScreen extends StatelessWidget {
           listenable: Listenable.merge([services.system, services.models, services.settings]),
           builder: (context, _) {
             final status = services.system.status;
-            final current = modelByFile(services.settings.settings.model);
+            final current = modelById(services.settings.settings.model);
             final hasModel = current != null && services.models.isDownloaded(current);
             final progress = services.models.progressOf(recommendedModel);
             final error = services.models.errorOf(recommendedModel);

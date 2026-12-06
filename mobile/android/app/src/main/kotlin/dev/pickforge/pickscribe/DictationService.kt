@@ -5,8 +5,10 @@ import android.accessibilityservice.AccessibilityService
 import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -23,11 +25,13 @@ class DictationService : AccessibilityService(), Bubble.Actions {
 
     private lateinit var prefs: BubblePrefs
     private lateinit var bubble: Bubble
+    private lateinit var caption: Caption
     private lateinit var pipeline: MethodChannel
     private val recorder = Recorder()
     private val main = Handler(Looper.getMainLooper())
 
-    // Sends the audio to the pipeline while the user speaks, so it can transcribe finished parts.
+    // Sends the audio to the pipeline while the user speaks, so a streaming model keeps up and
+    // Whisper can transcribe finished parts.
     private val streamAudio = object : Runnable {
         override fun run() {
             if (state != State.LISTENING) return
@@ -59,10 +63,19 @@ class DictationService : AccessibilityService(), Bubble.Actions {
     override fun onServiceConnected() {
         prefs = BubblePrefs(this)
         bubble = Bubble(this, prefs, this)
+        caption = Caption(this)
         prefs.listen(prefsListener)
         val engine = FlutterEngineCache.getInstance().get(PickScribeApplication.ENGINE_ID)
             ?: error("the Flutter engine starts with the application")
         pipeline = MethodChannel(engine.dartExecutor.binaryMessenger, PIPELINE_CHANNEL)
+        pipeline.setMethodCallHandler { call, result ->
+            if (call.method == "partial") {
+                showPartial(call.argument<Int>("session"), call.argument<String>("text"))
+                result.success(null)
+            } else {
+                result.notImplemented()
+            }
+        }
         refresh()
     }
 
@@ -84,6 +97,8 @@ class DictationService : AccessibilityService(), Bubble.Actions {
         finishWhenBegun = null
         // The system can unbind the service before it connects.
         if (::prefs.isInitialized) prefs.stopListening(prefsListener)
+        if (::pipeline.isInitialized) pipeline.setMethodCallHandler(null)
+        if (::caption.isInitialized) caption.remove()
         if (::bubble.isInitialized) bubble.destroy()
         super.onDestroy()
     }
@@ -168,7 +183,7 @@ class DictationService : AccessibilityService(), Bubble.Actions {
         // The pipeline loads the model now, while the user speaks.
         pipeline.invokeMethod(
             "begin",
-            mapOf("session" to session),
+            mapOf("session" to session, "thermal" to thermalStatus()),
             object : MethodChannel.Result {
                 override fun success(result: Any?) {
                     if (mine != session || state == State.IDLE) return
@@ -250,6 +265,21 @@ class DictationService : AccessibilityService(), Bubble.Actions {
         pipeline.invokeMethod("cancel", null)
     }
 
+    // The text so far from a streaming model, for the current dictation only.
+    private fun showPartial(forSession: Int?, text: String?) {
+        if (forSession != session || (state != State.LISTENING && state != State.THINKING)) return
+        bubble.removeHint()
+        caption.show(text.orEmpty(), bubble.frame)
+    }
+
+    // Whisper uses fewer threads once the phone throttles.
+    private fun thermalStatus(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            getSystemService(PowerManager::class.java).currentThermalStatus
+        } else {
+            0
+        }
+
     private fun deliver(result: Map<*, *>?) {
         val text = result?.get("text") as? String
         val id = result?.get("id") as? String
@@ -265,6 +295,7 @@ class DictationService : AccessibilityService(), Bubble.Actions {
     }
 
     private fun finish() {
+        caption.remove()
         field = null
         finishWhenBegun = null
         state = State.IDLE
@@ -272,13 +303,17 @@ class DictationService : AccessibilityService(), Bubble.Actions {
         refresh()
     }
 
-    private fun say(message: Int) = bubble.say(getString(message))
+    private fun say(message: Int) = say(getString(message))
 
-    private fun say(message: String) = bubble.say(message)
+    // A hint and the caption share the space beside the bubble.
+    private fun say(message: String) {
+        caption.remove()
+        bubble.say(message)
+    }
 
     companion object {
         const val PIPELINE_CHANNEL = "pickscribe/pipeline"
-        private const val STREAM_MS = 200L
+        private const val STREAM_MS = 100L
         private const val TAG = "PickScribe"
     }
 }

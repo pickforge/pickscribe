@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pickscribe/dictionary.dart';
 import 'package:pickscribe/history.dart';
+import 'package:pickscribe/live.dart';
 import 'package:pickscribe/models.dart';
 import 'package:pickscribe/pipeline.dart';
 import 'package:pickscribe/settings.dart';
@@ -45,6 +46,48 @@ class FakeModel implements Transcriber {
   void dispose() {}
 }
 
+/// Records each call and answers finish with [text], or waits for [gate] first.
+class FakeLive implements LiveTranscriber {
+  final calls = <String>[];
+  final _partials = StreamController<LivePartial>.broadcast(sync: true);
+  final _finishing = <int, Completer<String>>{};
+  String text = '';
+  Completer<void>? gate;
+  bool disposed = false;
+
+  void say(int session, String text) => _partials.add((session: session, text: text));
+
+  @override
+  Stream<LivePartial> get partials => _partials.stream;
+
+  @override
+  void start(int session, String language) => calls.add('start $session $language');
+
+  @override
+  void audio(int session, Float32List pcm) => calls.add('audio $session ${pcm.length}');
+
+  @override
+  Future<String> finish(int session) {
+    calls.add('finish $session');
+    final done = _finishing[session] = Completer<String>();
+    (gate?.future ?? Future<void>.value()).then((_) {
+      if (!done.isCompleted) done.complete(text);
+    });
+    return done.future;
+  }
+
+  @override
+  void cancel(int session) {
+    calls.add('cancel $session');
+    _finishing.remove(session)?.completeError(const LiveCancelled());
+  }
+
+  @override
+  void dispose() => disposed = true;
+}
+
+final whisperModel = modelById('ggml-large-v3-turbo-q8_0.bin')! as WhisperModel;
+
 Float32List tone(double seconds, {bool loud = true}) {
   final random = Random(1);
   return Float32List.fromList([
@@ -59,20 +102,38 @@ void main() {
   late HistoryStore history;
   late FakeModel model;
   late Pipeline pipeline;
+  late SettingsStore settings;
+  late DictionaryStore dictionary;
+  late ModelManager models;
   var loads = 0;
+  late FakeLive live;
+  var liveLoads = 0;
+  Completer<void>? liveLoaded;
+  final partials = <Map<Object?, Object?>>[];
 
   setUp(() async {
     dir = await Directory.systemTemp.createTemp('pipeline');
-    final settings = SettingsStore(dir);
+    settings = SettingsStore(dir);
     await settings.load();
-    final models = ModelManager(dir);
-    await models.fileOf(recommendedModel).writeAsString('model');
-    await settings.update(settings.settings.copyWith(model: recommendedModel.file));
-    final dictionary = DictionaryStore(dir);
+    models = ModelManager(dir);
+    await models.fileOf(whisperModel).writeAsString('model');
+    await settings.update(settings.settings.copyWith(model: whisperModel.file));
+    dictionary = DictionaryStore(dir);
     await dictionary.load();
     history = HistoryStore(dir);
     await history.load();
     loads = 0;
+    live = FakeLive();
+    liveLoads = 0;
+    liveLoaded = null;
+    partials.clear();
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
+      pipelineChannel,
+      (call) async {
+        if (call.method == 'partial') partials.add(call.arguments as Map<Object?, Object?>);
+        return null;
+      },
+    );
     pipeline = Pipeline(
       models: models,
       settings: settings,
@@ -82,9 +143,23 @@ void main() {
         loads++;
         return model;
       },
+      loadLive: (_) async {
+        liveLoads++;
+        await liveLoaded?.future;
+        return live;
+      },
+      countBigCores: () => 8,
     );
   });
   tearDown(() => dir.delete(recursive: true));
+
+  Future<void> useStreaming({List<String> languages = const ['pt', 'en']}) async {
+    final folder = models.dirOf(nemotron)..createSync();
+    for (final file in nemotron.files) {
+      File('${folder.path}/${file.name}').writeAsStringSync('model');
+    }
+    await settings.update(settings.settings.copyWith(model: nemotron.id, languages: languages));
+  }
 
   // Feeds [audio] in 200 ms pieces, like the bubble service.
   void stream(int session, Float32List audio) {
@@ -169,4 +244,144 @@ void main() {
     expect((await pipeline.finish(6, tone(0.2)))['text'], 'Certo.');
     expect(model.calls.single.samples, lessThan(3 * sampleRate));
   });
+
+  group('streaming', () {
+    test('forwards partials with the session and returns the final text', () async {
+      await useStreaming();
+      await dictionary.add(DictionaryEntry('Pickforge', heard: 'Bitforge'));
+      live.text = 'Olá Bitforge.';
+      pipeline.begin(10);
+      stream(10, tone(1));
+      await pumpEventQueue();
+      expect(live.calls.first, 'start 10 auto');
+      live.say(10, 'Olá');
+      live.say(10, 'x' * 250);
+      await pumpEventQueue();
+      expect(partials, [
+        {'session': 10, 'text': 'Olá'},
+        {'session': 10, 'text': 'x' * 200},
+      ]);
+      final result = await pipeline.finish(10, tone(0.1), app: 'chat');
+      expect(result['text'], 'Olá Pickforge.');
+      expect(live.calls.last, 'finish 10');
+      expect(history.items.single.text, 'Olá Pickforge.');
+      expect(history.items.single.transcript, 'Olá Bitforge.');
+      expect(history.items.single.audioMs, 1100);
+      expect(loads, 0);
+    });
+
+    test('one language goes to the engine as its code', () async {
+      await useStreaming(languages: ['pt']);
+      pipeline.begin(11);
+      await pumpEventQueue();
+      expect(live.calls, ['start 11 pt']);
+    });
+
+    test('audio waits until the model has loaded, and the model stays loaded', () async {
+      await useStreaming();
+      liveLoaded = Completer();
+      pipeline.begin(12);
+      pipeline.audio(12, Float32List(1600));
+      pipeline.audio(12, Float32List(800));
+      await pumpEventQueue();
+      expect(live.calls, isEmpty);
+      liveLoaded!.complete();
+      await pumpEventQueue();
+      expect(live.calls, ['start 12 auto', 'audio 12 1600', 'audio 12 800']);
+      pipeline.audio(12, Float32List(400));
+      expect(live.calls.last, 'audio 12 400');
+      await pipeline.finish(12, Float32List(0));
+
+      pipeline.begin(13);
+      await pumpEventQueue();
+      expect(live.calls.last, 'start 13 auto');
+      expect(liveLoads, 1);
+    });
+
+    test('cancel drops the stream and every later partial', () async {
+      await useStreaming();
+      live.gate = Completer();
+      pipeline.begin(14);
+      stream(14, tone(1));
+      await pumpEventQueue();
+      final finishing = pipeline.finish(14, tone(0.1));
+      await pumpEventQueue();
+      pipeline.cancel();
+      live.say(14, 'tarde demais');
+      live.gate!.complete();
+      await expectLater(
+        finishing,
+        throwsA(isA<PlatformException>().having((error) => error.code, 'code', 'cancelled')),
+      );
+      expect(live.calls, contains('cancel 14'));
+      expect(partials, isEmpty);
+      expect(history.items, isEmpty);
+    });
+
+    test('a cancel before the model loads never starts the stream', () async {
+      await useStreaming();
+      liveLoaded = Completer();
+      pipeline.begin(15);
+      pipeline.audio(15, Float32List(1600));
+      pipeline.cancel();
+      liveLoaded!.complete();
+      await pumpEventQueue();
+      expect(live.calls, isEmpty);
+      await expectLater(pipeline.finish(15, Float32List(0)), throwsA(isA<PlatformException>()));
+    });
+
+    test('partials and audio of an old session are dropped', () async {
+      await useStreaming();
+      pipeline.begin(16);
+      await pumpEventQueue();
+      pipeline.begin(17);
+      await pumpEventQueue();
+      pipeline.audio(16, Float32List(1600));
+      live.say(16, 'velho');
+      live.say(17, 'novo');
+      await pumpEventQueue();
+      expect(live.calls, isNot(contains('audio 16 1600')));
+      expect(partials, [
+        {'session': 17, 'text': 'novo'},
+      ]);
+      await expectLater(pipeline.finish(16, Float32List(0)), throwsA(isA<PlatformException>()));
+    });
+
+    test('switching model kind frees the other engine', () async {
+      var whisperDisposed = false;
+      model = _DisposeSpy(['Whisper.'], () => whisperDisposed = true);
+      pipeline.begin(18);
+      stream(18, tone(1));
+      expect((await pipeline.finish(18, tone(0.1)))['text'], 'Whisper.');
+
+      await useStreaming();
+      pipeline.begin(19);
+      await pumpEventQueue();
+      expect(whisperDisposed, isTrue);
+      await pipeline.finish(19, Float32List(0));
+
+      await settings.update(settings.settings.copyWith(model: whisperModel.file));
+      pipeline.begin(20);
+      await pumpEventQueue();
+      expect(live.disposed, isTrue);
+    });
+  });
+
+  test('the Whisper thread count follows big cores and heat', () {
+    expect(whisperThreads(6, bigCores: 8, thermal: 0), 6);
+    expect(whisperThreads(6, bigCores: 5, thermal: 0), 5);
+    expect(whisperThreads(6, bigCores: 5, thermal: 2), 3);
+    expect(whisperThreads(2, bigCores: 5, thermal: 4), 2);
+    expect(whisperThreads(6, bigCores: 0, thermal: 1), 6);
+    expect(whisperThreads(0, bigCores: 0, thermal: 0), 1);
+  });
+}
+
+class _DisposeSpy extends FakeModel {
+  _DisposeSpy(super.texts, this.onDispose);
+
+  final void Function() onDispose;
+
+  @override
+  void dispose() => onDispose();
 }

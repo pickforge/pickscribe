@@ -66,6 +66,9 @@ class Bubble(
 
     private fun sizePx() = (prefs.sizeDp * density).toInt()
 
+    /** Where the bubble is on screen, for windows placed beside it. */
+    val frame get() = Rect(params.x, params.y, params.x + params.width, params.y + params.height)
+
     private fun dp(value: Int) = (value * density).toInt()
 
     fun show() {
@@ -226,7 +229,7 @@ class Bubble(
         label.postDelayed(hideHint, HINT_MS)
     }
 
-    private fun removeHint() {
+    fun removeHint() {
         hint?.let {
             it.removeCallbacks(hideHint)
             windows.removeView(it)

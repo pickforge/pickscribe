@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 
 import 'dictionary.dart';
 import 'history.dart';
+import 'live.dart';
 import 'models.dart';
 import 'pauses.dart';
 import 'settings.dart';
@@ -15,9 +16,11 @@ const pipelineChannel = MethodChannel('pickscribe/pipeline');
 const sampleRate = 16000;
 
 typedef ModelLoader = Future<Transcriber> Function(String path);
+typedef LiveLoader = Future<LiveTranscriber> Function(String dir);
 
 /// Turns a recording from the bubble into text and keeps it in History. The audio arrives
-/// while the user speaks, and each part that ends at a pause is transcribed right away, so
+/// while the user speaks. A streaming model decodes it as it comes and sends the text so far
+/// to the bubble. With Whisper, each part that ends at a pause is transcribed right away, so
 /// only the last part is left when the user stops. It runs on the app's single engine, so
 /// the model stays loaded between dictations.
 class Pipeline {
@@ -27,13 +30,19 @@ class Pipeline {
     required this.dictionary,
     required this.history,
     ModelLoader? loadModel,
-  }) : _loadModel = loadModel ?? Whisper.load;
+    LiveLoader? loadLive,
+    int Function()? countBigCores,
+  }) : _loadModel = loadModel ?? Whisper.load,
+       _loadLive = loadLive ?? LiveEngine.load,
+       _countBigCores = countBigCores ?? bigCores;
 
   final ModelManager models;
   final SettingsStore settings;
   final DictionaryStore dictionary;
   final HistoryStore history;
   final ModelLoader _loadModel;
+  final LiveLoader _loadLive;
+  final int Function() _countBigCores;
 
   Transcriber? _model;
   String? _loadedPath;
@@ -42,11 +51,15 @@ class Pipeline {
   int _jobs = 0;
   int _cancelledThrough = 0;
 
+  Future<LiveTranscriber>? _live;
+  String? _livePath;
+  _LiveDictation? _dictation;
+
   void listen() => pipelineChannel.setMethodCallHandler((call) async {
     final args = call.arguments as Map?;
     switch (call.method) {
       case 'begin':
-        begin(args!['session'] as int);
+        begin(args!['session'] as int, thermal: args['thermal'] as int? ?? 0);
         return null;
       case 'audio':
         audio(args!['session'] as int, args['pcm'] as Float32List);
@@ -68,17 +81,35 @@ class Pipeline {
     }
   });
 
-  /// Starts recording [session] and loads the model while the user speaks.
-  void begin(int session) {
-    _recording = _Recording(session);
+  /// Starts recording [session] and loads the model while the user speaks. [thermal] is
+  /// Android's thermal status, which lowers the Whisper thread count on a hot phone.
+  void begin(int session, {int thermal = 0}) {
+    final model = _currentModel();
+    if (model is StreamingModel) {
+      _recording = null;
+      _beginLive(session, models.dirOf(model).path);
+      return;
+    }
+    _dictation = null;
+    _freeLive();
+    final threads = whisperThreads(
+      settings.settings.threads,
+      bigCores: _countBigCores(),
+      thermal: thermal,
+    );
+    _recording = _Recording(session, threads);
     _enqueue((job) async {
-      final model = _currentModel();
-      if (model != null) await _load(models.fileOf(model).path);
+      if (model is WhisperModel) await _load(models.fileOf(model).path);
     }).ignore();
   }
 
-  /// Adds audio to [session] and transcribes the part before a pause, if one ended.
+  /// Adds audio to [session]. With Whisper, transcribes the part before a pause, if one ended.
   void audio(int session, Float32List pcm) {
+    final dictation = _dictation;
+    if (dictation != null) {
+      if (dictation.session == session && !dictation.finishing) dictation.add(pcm);
+      return;
+    }
     final recording = _recording;
     if (recording == null || recording.session != session) return;
     recording.add(pcm);
@@ -89,6 +120,10 @@ class Pipeline {
   /// Adds the last audio of [session], waits for every part, applies the dictionary, and adds
   /// the text to History. Returns the History id and the text.
   Future<Map<String, Object>> finish(int session, Float32List pcm, {String? app}) async {
+    final dictation = _dictation;
+    if (dictation != null && dictation.session == session) {
+      return _finishLive(dictation, pcm, app: app);
+    }
     final recording = _recording;
     if (recording == null || recording.session != session) throw _cancelled();
     _recording = null;
@@ -103,6 +138,11 @@ class Pipeline {
       'PickScribe: ${settings.settings.model}, ${audioMs}ms audio in ${parts.length} parts, '
       '${clock.elapsedMilliseconds}ms after stop',
     );
+    return _keep(transcript, audioMs, app);
+  }
+
+  /// Applies the dictionary to [transcript] and adds it to History.
+  Future<Map<String, Object>> _keep(String transcript, int audioMs, String? app) async {
     final text = dictionary.dictionary.apply(transcript);
     if (text.trim().isEmpty) return {'text': ''};
     final now = DateTime.now();
@@ -126,6 +166,9 @@ class Pipeline {
 
   /// Drops the recording and every transcription that started before now.
   void cancel() {
+    final dictation = _dictation;
+    _dictation = null;
+    dictation?.engine?.cancel(dictation.session);
     _recording = null;
     _cancelledThrough = _jobs;
     _model?.abort();
@@ -150,7 +193,7 @@ class Pipeline {
   Future<String> _transcribe(int job, _Recording recording, Float32List pcm) async {
     final config = settings.settings;
     final model = _currentModel();
-    if (model == null) {
+    if (model is! WhisperModel) {
       throw PlatformException(code: 'model', message: 'Open PickScribe and download a model.');
     }
     final whisper = await _load(models.fileOf(model).path);
@@ -166,7 +209,7 @@ class Pipeline {
           dictionary.dictionary.prompt,
           recording.context,
         ].where((text) => text.isNotEmpty).join(' '),
-        threads: config.threads,
+        threads: recording.threads,
         beamSize: config.beamSize,
       );
     } on WhisperCancelled {
@@ -192,9 +235,104 @@ class Pipeline {
     return result;
   }
 
-  WhisperModel? _currentModel() {
-    final model = modelByFile(settings.settings.model);
+  SpeechModel? _currentModel() {
+    final model = modelById(settings.settings.model);
     return model != null && models.isDownloaded(model) ? model : null;
+  }
+
+  void _beginLive(int session, String dir) {
+    // Whisper and the streaming model together would hold about 2 GB.
+    _enqueue((job) async {
+      _model?.dispose();
+      _model = null;
+      _loadedPath = null;
+    }).ignore();
+    final dictation = _dictation = _LiveDictation(session);
+    dictation.ready = _liveAt(dir).then((engine) {
+      if (_dictation == dictation) {
+        dictation.attach(engine, liveLanguage(settings.settings.languages));
+      }
+      return engine;
+    });
+    // finish reports a failed load; until then, nothing else should.
+    dictation.ready.ignore();
+  }
+
+  /// The streaming engine for the model in [dir], loading it on first use.
+  Future<LiveTranscriber> _liveAt(String dir) {
+    final live = _live;
+    if (live != null && _livePath == dir) return live;
+    _freeLive();
+    final loading = _live = _loadLive(dir).then((engine) {
+      engine.partials.listen(_showPartial);
+      return engine;
+    });
+    _livePath = dir;
+    // A failed load is tried again at the next dictation.
+    loading
+        .then(
+          (_) {},
+          onError: (Object _) {
+            if (_live != loading) return;
+            _live = null;
+            _livePath = null;
+          },
+        )
+        .ignore();
+    return loading;
+  }
+
+  void _freeLive() {
+    final live = _live;
+    _live = null;
+    _livePath = null;
+    live?.then((engine) => engine.dispose(), onError: (Object _) {}).ignore();
+  }
+
+  void _showPartial(LivePartial partial) {
+    final dictation = _dictation;
+    if (dictation == null || dictation.session != partial.session) return;
+    dictation.firstPartialMs ??= dictation.clock.elapsedMilliseconds;
+    final text = partial.text;
+    pipelineChannel.invokeMethod('partial', {
+      'session': partial.session,
+      'text': text.substring(max(0, text.length - 200)),
+    }).ignore();
+  }
+
+  Future<Map<String, Object>> _finishLive(
+    _LiveDictation dictation,
+    Float32List pcm, {
+    String? app,
+  }) async {
+    dictation.add(pcm);
+    dictation.finishing = true;
+    final stop = Stopwatch()..start();
+    final String transcript;
+    try {
+      final engine = await dictation.ready;
+      if (_dictation != dictation) throw _cancelled();
+      transcript = await engine.finish(dictation.session);
+    } on LiveCancelled {
+      throw _cancelled();
+    } on PlatformException {
+      rethrow;
+    } catch (error) {
+      if (_dictation == dictation) _dictation = null;
+      // The next dictation loads the model again.
+      _freeLive();
+      throw PlatformException(code: 'engine', message: '$error');
+    }
+    if (_dictation != dictation) throw _cancelled();
+    _dictation = null;
+    final audioMs = dictation.samples * 1000 ~/ sampleRate;
+    // Timings only: logs never hold dictated text.
+    debugPrint(
+      'PickScribe: ${settings.settings.model}, ${audioMs}ms audio, '
+      'first text ${dictation.firstPartialMs ?? '-'}ms after begin, '
+      '${stop.elapsedMilliseconds}ms after stop',
+    );
+    return _keep(transcript, audioMs, app);
   }
 
   Future<Transcriber> _load(String path) async {
@@ -212,11 +350,47 @@ class Pipeline {
       PlatformException(code: 'cancelled', message: 'Cancelled');
 }
 
-/// One recording from the bubble, with the parts already sent for transcription.
-class _Recording {
-  _Recording(this.session);
+/// One dictation with a streaming model. Audio waits here until the model has loaded.
+class _LiveDictation {
+  _LiveDictation(this.session);
 
   final int session;
+  final clock = Stopwatch()..start();
+  late final Future<LiveTranscriber> ready;
+  LiveTranscriber? engine;
+  final _waiting = <Float32List>[];
+  int samples = 0;
+  int? firstPartialMs;
+
+  /// True after the stop tap, when only the last audio may still arrive.
+  bool finishing = false;
+
+  void add(Float32List pcm) {
+    samples += pcm.length;
+    final engine = this.engine;
+    if (engine == null) {
+      _waiting.add(pcm);
+    } else {
+      engine.audio(session, pcm);
+    }
+  }
+
+  void attach(LiveTranscriber engine, String language) {
+    engine.start(session, language);
+    for (final pcm in _waiting) {
+      engine.audio(session, pcm);
+    }
+    _waiting.clear();
+    this.engine = engine;
+  }
+}
+
+/// One recording from the bubble, with the parts already sent for transcription.
+class _Recording {
+  _Recording(this.session, this.threads);
+
+  final int session;
+  final int threads;
   final levels = SpeechLevels();
   final parts = <Future<String>>[];
   Float32List _audio = Float32List(30 * sampleRate);
