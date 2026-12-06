@@ -71,11 +71,13 @@ class Bubble(
 
     private fun dp(value: Int) = (value * density).toInt()
 
-    fun show() {
-        if (shown || menu != null) return
+    /** Shows the bubble. Returns true when it was hidden before. */
+    fun show(): Boolean {
+        if (shown || menu != null) return false
         applyPrefs()
         windows.addView(view, params)
         shown = true
+        return true
     }
 
     fun hide() {
@@ -146,7 +148,7 @@ class Bubble(
 
     // The screen in the pixels the overlay windows are placed in. Before Android 11 the system
     // places them inside the system bars and the cutout, in the space the configuration gives.
-    private fun screen(): Rect {
+    fun screen(): Rect {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) return windows.currentWindowMetrics.bounds
         val space = context.resources.configuration
         return Rect(0, 0, dp(space.screenWidthDp), dp(space.screenHeightDp))
@@ -444,7 +446,7 @@ class Bubble(
         hide()
     }
 
-    private fun overlayParams(width: Int, height: Int) = WindowManager.LayoutParams(
+    fun overlayParams(width: Int, height: Int) = WindowManager.LayoutParams(
         width,
         height,
         WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,

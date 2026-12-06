@@ -10,6 +10,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
@@ -63,7 +64,8 @@ class DictationService : AccessibilityService(), Bubble.Actions {
     override fun onServiceConnected() {
         prefs = BubblePrefs(this)
         bubble = Bubble(this, prefs, this)
-        caption = Caption(this)
+        val wrap = WindowManager.LayoutParams.WRAP_CONTENT
+        caption = Caption(this, bubble.overlayParams(wrap, wrap))
         prefs.listen(prefsListener)
         val engine = FlutterEngineCache.getInstance().get(PickScribeApplication.ENGINE_ID)
             ?: error("the Flutter engine starts with the application")
@@ -119,7 +121,8 @@ class DictationService : AccessibilityService(), Bubble.Actions {
         logVisibility(app, hiddenBecause)
         if (hiddenBecause == null) {
             bubbleApp = app
-            bubble.show()
+            // The model loads now, so the first tap does not wait for it.
+            if (bubble.show()) pipeline.invokeMethod("warm", null)
         } else {
             bubble.hide()
         }
@@ -269,7 +272,7 @@ class DictationService : AccessibilityService(), Bubble.Actions {
     private fun showPartial(forSession: Int?, text: String?) {
         if (forSession != session || (state != State.LISTENING && state != State.THINKING)) return
         bubble.removeHint()
-        caption.show(text.orEmpty(), bubble.frame)
+        caption.show(text.orEmpty(), bubble.frame, bubble.screen())
     }
 
     // Whisper uses fewer threads once the phone throttles.

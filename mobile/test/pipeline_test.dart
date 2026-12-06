@@ -298,6 +298,28 @@ void main() {
       expect(liveLoads, 1);
     });
 
+    test('the model loads when the bubble shows, and the first dictation reuses it', () async {
+      await useStreaming();
+      pipeline.warm();
+      pipeline.warm();
+      await pumpEventQueue();
+      expect(liveLoads, 1);
+      expect(live.calls, isEmpty);
+      pipeline.begin(21);
+      pipeline.audio(21, Float32List(1600));
+      await pumpEventQueue();
+      expect(live.calls, ['start 21 auto', 'audio 21 1600']);
+      expect(liveLoads, 1);
+      await pipeline.finish(21, Float32List(0));
+    });
+
+    test('a Whisper model is not loaded before the first tap', () async {
+      pipeline.warm();
+      await pumpEventQueue();
+      expect(loads, 0);
+      expect(liveLoads, 0);
+    });
+
     test('cancel drops the stream and every later partial', () async {
       await useStreaming();
       live.gate = Completer();

@@ -2,7 +2,6 @@ package dev.pickforge.pickscribe
 
 import android.content.Context
 import android.graphics.Color
-import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.text.StaticLayout
@@ -15,33 +14,30 @@ import android.widget.TextView
  * Shows the text so far beside the bubble while a streaming model transcribes. It looks like
  * the bubble's hints, shows the end of the text, and never takes touches or focus.
  */
-class Caption(private val context: Context) {
+class Caption(private val context: Context, private val params: WindowManager.LayoutParams) {
     private val windows = context.getSystemService(WindowManager::class.java)
-    private val density = context.resources.displayMetrics.density
-    private val params = WindowManager.LayoutParams(
-        WindowManager.LayoutParams.WRAP_CONTENT,
-        WindowManager.LayoutParams.WRAP_CONTENT,
-        WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-        PixelFormat.TRANSLUCENT,
-    ).apply { gravity = Gravity.TOP or Gravity.START }
+
+    // Read each time, since a foldable's two screens can differ.
+    private val density get() = context.resources.displayMetrics.density
     private var label: TextView? = null
+
+    init {
+        params.gravity = Gravity.TOP or Gravity.START
+        params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+    }
 
     private fun dp(value: Int) = (value * density).toInt()
 
-    /** Shows [text] beside [bubble], or removes the caption when the text is empty. */
-    fun show(text: String, bubble: Rect) {
+    /** Shows [text] beside [bubble] on [screen], or removes the caption when the text is empty. */
+    fun show(text: String, bubble: Rect, screen: Rect) {
         if (text.isBlank()) {
             remove()
             return
         }
         val view = label ?: create()
-        val screen = context.resources.displayMetrics
         val gap = dp(10)
         val left = bubble.left - 2 * gap
-        val right = screen.widthPixels - bubble.right - 2 * gap
+        val right = screen.right - bubble.right - 2 * gap
         val onLeft = left > right
         val width = minOf(dp(MAX_WIDTH_DP), maxOf(left, right)).coerceAtLeast(dp(MIN_WIDTH_DP))
         view.maxWidth = width
@@ -51,9 +47,9 @@ class Caption(private val context: Context) {
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
         )
         val x = if (onLeft) bubble.left - gap - view.measuredWidth else bubble.right + gap
-        params.x = x.coerceIn(0, maxOf(0, screen.widthPixels - view.measuredWidth))
+        params.x = x.coerceIn(0, maxOf(0, screen.right - view.measuredWidth))
         params.y = (bubble.centerY() - view.measuredHeight / 2)
-            .coerceIn(0, maxOf(0, screen.heightPixels - view.measuredHeight))
+            .coerceIn(0, maxOf(0, screen.bottom - view.measuredHeight))
         if (label == null) {
             windows.addView(view, params)
             label = view

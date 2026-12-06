@@ -58,6 +58,9 @@ class Pipeline {
   void listen() => pipelineChannel.setMethodCallHandler((call) async {
     final args = call.arguments as Map?;
     switch (call.method) {
+      case 'warm':
+        warm();
+        return null;
       case 'begin':
         begin(args!['session'] as int, thermal: args['thermal'] as int? ?? 0);
         return null;
@@ -80,6 +83,16 @@ class Pipeline {
         throw MissingPluginException(call.method);
     }
   });
+
+  /// Loads the streaming model when the bubble shows, before the first tap. Without this, the
+  /// first dictation after the app starts waits several seconds for the model.
+  void warm() {
+    if (_recording != null || _dictation != null) return;
+    final model = _currentModel();
+    if (model is! StreamingModel) return;
+    _freeWhisper();
+    _liveAt(models.dirOf(model).path).ignore();
+  }
 
   /// Starts recording [session] and loads the model while the user speaks. [thermal] is
   /// Android's thermal status, which lowers the Whisper thread count on a hot phone.
@@ -240,13 +253,17 @@ class Pipeline {
     return model != null && models.isDownloaded(model) ? model : null;
   }
 
-  void _beginLive(int session, String dir) {
-    // Whisper and the streaming model together would hold about 2 GB.
+  // Whisper and the streaming model together would hold about 2 GB.
+  void _freeWhisper() {
     _enqueue((job) async {
       _model?.dispose();
       _model = null;
       _loadedPath = null;
     }).ignore();
+  }
+
+  void _beginLive(int session, String dir) {
+    _freeWhisper();
     final dictation = _dictation = _LiveDictation(session);
     dictation.ready = _liveAt(dir).then((engine) {
       if (_dictation == dictation) {
