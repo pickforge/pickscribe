@@ -101,13 +101,21 @@ class Bubble(
     // nearest edge once, before the service listens for changes to the settings.
     private fun migratePosition() {
         val (x, y) = prefs.legacyPosition ?: return
-        // Android 11 alone counted those pixels from inside the system bars.
-        val (left, top) = if (Build.VERSION.SDK_INT == Build.VERSION_CODES.R) {
-            bars().let { it.left to it.top }
-        } else {
-            0 to 0
-        }
+        val (left, top) = legacyOrigin()
         prefs.savePlacement(prefs.placement ?: nearestEdge(x + left, y + top))
+    }
+
+    // Where earlier versions counted pixels from. Android 12 and later kept the overlay clear
+    // of the camera cutout, and Android 11 kept it clear of the system bars too. Before
+    // Android 11 the overlays still count the old way.
+    private fun legacyOrigin(): Pair<Int, Int> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return 0 to 0
+        val kept = if (Build.VERSION.SDK_INT == Build.VERSION_CODES.R) {
+            WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+        } else {
+            WindowInsets.Type.displayCutout()
+        }
+        return insets(kept).let { it.left to it.top }
     }
 
     private fun nearestEdge(x: Int, y: Int) = BubblePlacement.nearest(x, y, sizePx(), restArea())
@@ -120,7 +128,7 @@ class Bubble(
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return BubblePlacement.Area(margin, margin, screen.right - margin, screen.bottom - margin)
         }
-        val bars = bars()
+        val bars = insets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
         return BubblePlacement.Area(
             left = screen.left + bars.left + margin,
             top = screen.top + bars.top + margin,
@@ -130,15 +138,15 @@ class Bubble(
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
-    private fun bars() = windows.currentWindowMetrics.windowInsets.getInsetsIgnoringVisibility(
-        WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout(),
-    )
+    private fun insets(types: Int) =
+        windows.currentWindowMetrics.windowInsets.getInsetsIgnoringVisibility(types)
 
-    // The screen in the pixels the overlay windows are placed in.
+    // The screen in the pixels the overlay windows are placed in. Before Android 11 the system
+    // places them inside the system bars and the cutout, in the space the configuration gives.
     private fun screen(): Rect {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) return windows.currentWindowMetrics.bounds
-        val metrics = context.resources.displayMetrics
-        return Rect(0, 0, metrics.widthPixels, metrics.heightPixels)
+        val space = context.resources.configuration
+        return Rect(0, 0, dp(space.screenWidthDp), dp(space.screenHeightDp))
     }
 
     // The saved edge and height on the current screen, which changes when the phone rotates or
