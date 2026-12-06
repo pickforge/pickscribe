@@ -197,6 +197,15 @@ impl Session {
         }
     }
 
+    /// Takes the dictionary terms as they are at the stop tap. When they changed since the
+    /// start, the whole recording is heard again with them, as it was when the dictionary
+    /// was read only at the stop tap.
+    pub fn retune(&mut self, terms: &[&str]) {
+        if vocabulary_prompt(terms) != self.glossary {
+            *self = Self::new(terms);
+        }
+    }
+
     /// The finished parts and the newest text of the part in progress, for the capsule.
     pub fn live_text(&self) -> String {
         join(self.texts.iter().chain(self.newest()))
@@ -245,14 +254,17 @@ impl Session {
 
     fn part(&mut self, end: usize, engine: &impl Engine) -> Result<()> {
         let start = self.part_start;
-        // A tail transcribed in this same pause already holds the whole part, whether the cut
-        // lies before or after the end of that tail.
-        let ahead = self.tail.take().filter(|tail| {
-            tail.start == start && !self.levels.has_speech(tail.end.min(end), tail.end.max(end))
-        });
-        let heard = match ahead {
-            Some(tail) => tail.heard,
-            None => self.transcribe(start, end, Use::Text, engine)?,
+        let tail = self.tail.take().filter(|tail| tail.start == start);
+        let (end, heard) = match tail {
+            // A tail transcribed in this same pause already holds the whole part, whether the
+            // cut lies before or after the end of that tail.
+            Some(tail) if !self.levels.has_speech(tail.end.min(end), tail.end.max(end)) => {
+                (end, tail.heard)
+            }
+            // The cut lies inside what the tail heard, as when a part is cut for its length.
+            // The tail ends in quiet, so the part ends there.
+            Some(tail) if end < tail.end => (tail.end, tail.heard),
+            _ => (end, self.transcribe(start, end, Use::Text, engine)?),
         };
         // The part counts as done only now, so a failure leaves its audio for another try.
         self.part_start = end;
@@ -279,7 +291,7 @@ impl Session {
         };
         let trust = match used {
             Use::Preview => Trust::Preview,
-            _ if spoken >= LANGUAGE_MIN => Trust::LongText,
+            _ if self.levels.loud(from, to) >= LANGUAGE_MIN => Trust::LongText,
             _ => Trust::ShortText,
         };
         let prompt = self.prompt();
@@ -368,11 +380,14 @@ impl Control {
     }
 }
 
+/// The whole recording and the dictionary terms, as they are at the stop tap.
+type Stop = (Vec<f32>, Vec<String>);
+
 /// The background transcription of one recording. Dropping it cancels the work: the part in
 /// progress runs out on its own thread and its result is dropped.
 pub struct Worker {
     control: Arc<Control>,
-    stop: Sender<Vec<f32>>,
+    stop: Sender<Stop>,
     done: Receiver<Result<Option<Assembly>>>,
 }
 
@@ -416,11 +431,13 @@ impl Worker {
         self.control.close();
     }
 
-    /// Hands over the whole recording and waits for the part in progress and the tail.
-    pub fn finish(self, recording: Vec<f32>) -> Result<Assembly> {
+    /// Hands over the whole recording and the dictionary terms as they are now, and waits
+    /// for the part in progress and the tail.
+    pub fn finish(self, recording: Vec<f32>, terms: &[&str]) -> Result<Assembly> {
         self.quiet();
+        let terms = terms.iter().map(|term| term.to_string()).collect();
         // A worker that panicked has hung up; the missing result reports that.
-        let _ = self.stop.send(recording);
+        let _ = self.stop.send((recording, terms));
         match self.done.recv() {
             Ok(Ok(Some(assembly))) => Ok(assembly),
             Ok(Ok(None)) => Err(anyhow!("transcription was cancelled")),
@@ -452,8 +469,13 @@ fn work<E: Engine>(
     mut source: impl FnMut(usize) -> Vec<f32>,
     show: impl Fn(String),
     control: &Control,
-    stopped: &Receiver<Vec<f32>>,
+    stopped: &Receiver<Stop>,
 ) -> Result<Option<Assembly>> {
+    let finish = |mut session: Session, (recording, terms): Stop| {
+        let terms: Vec<_> = terms.iter().map(String::as_str).collect();
+        session.retune(&terms);
+        session.finish(&recording, engine).map(Some)
+    };
     loop {
         if control.cancelled.load(Ordering::SeqCst) {
             return Ok(None);
@@ -466,7 +488,7 @@ fn work<E: Engine>(
             stopped.try_recv()
         };
         match stop {
-            Ok(recording) => return session.finish(&recording, engine).map(Some),
+            Ok(stop) => return finish(session, stop),
             Err(TryRecvError::Disconnected) => return Ok(None),
             Err(TryRecvError::Empty) => {}
         }
@@ -478,7 +500,7 @@ fn work<E: Engine>(
             continue;
         }
         match stopped.recv_timeout(POLL) {
-            Ok(recording) => return session.finish(&recording, engine).map(Some),
+            Ok(stop) => return finish(session, stop),
             Err(RecvTimeoutError::Disconnected) => return Ok(None),
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -810,6 +832,37 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_for_length_inside_what_the_tail_heard_keeps_the_tail() {
+        // The pause starts so late that it ends after the longest part.
+        let audio = recording(&[(24.6, true), (0.45, false)]);
+        let engine = Script::new(&["whole", "never"]);
+        let mut session = Session::new(&[]);
+        drive(&mut session, &audio, &engine);
+        let mut ended = audio.clone();
+        ended.extend(recording(&[(5.0, false)]));
+        let assembly = session.finish(&ended, &engine).unwrap();
+        assert_eq!(assembly.text, "whole");
+        assert_eq!(engine.calls().len(), 1);
+    }
+
+    #[test]
+    fn terms_that_changed_while_recording_are_heard_at_the_stop_tap() {
+        let audio = recording(&[(5.0, true), (1.0, false), (2.0, true), (0.5, false)]);
+        let engine = Script::new(&["old one", "old two", "new one", "new two"]);
+        let mut session = Session::new(&["Bitforge"]);
+        drive(&mut session, &audio, &engine);
+        session.retune(&["Bitforge"]);
+        assert_eq!(session.live_text(), "old one old two");
+        session.retune(&["Bitforge", "Pickforge"]);
+        let assembly = session.finish(&audio, &engine).unwrap();
+        assert_eq!(assembly.text, "new one new two");
+        assert_eq!(assembly.doubtful, ["new one?", "new two?"]);
+        let prompts: Vec<_> = engine.calls().into_iter().map(|call| call.2).collect();
+        assert_eq!(prompts[2], "Glossary: Bitforge, Pickforge.");
+        assert_eq!(prompts[3], "Glossary: Bitforge, Pickforge. new one");
+    }
+
+    #[test]
     fn a_noise_that_comes_out_as_punctuation_adds_nothing() {
         let audio = recording(&[(5.0, true), (1.0, false), (0.3, true), (0.4, false)]);
         let engine = Script::new(&["One.", " ."]);
@@ -962,7 +1015,7 @@ mod tests {
         started.recv_timeout(Duration::from_secs(2)).unwrap();
         worker.quiet();
         release.send(()).unwrap();
-        let assembly = worker.finish(audio).unwrap();
+        let assembly = worker.finish(audio, &[]).unwrap();
         assert_eq!(assembly.text, "late");
         assert_eq!(assembly.parts, 1);
         assert!(live.try_recv().is_err());
@@ -985,7 +1038,7 @@ mod tests {
             live.recv_timeout(Duration::from_secs(2)).unwrap(),
             "hello there"
         );
-        let assembly = worker.finish(audio).unwrap();
+        let assembly = worker.finish(audio, &[]).unwrap();
         assert_eq!(assembly.text, "hello there");
         assert_eq!(engine.calls().len(), 1);
     }
@@ -1013,7 +1066,7 @@ mod tests {
         asking.recv_timeout(Duration::from_secs(2)).unwrap();
         worker.quiet();
         go.send(()).unwrap();
-        let assembly = worker.finish(audio).unwrap();
+        let assembly = worker.finish(audio, &[]).unwrap();
         assert_eq!(assembly.text, "whole");
         assert_eq!(engine.calls().len(), 1);
         assert!(live.try_recv().is_err());
@@ -1063,7 +1116,9 @@ mod tests {
             if cancel {
                 drop(worker);
             } else {
-                let heard = worker.finish(audio.clone()).map(|assembly| assembly.text);
+                let heard = worker
+                    .finish(audio.clone(), &[])
+                    .map(|assembly| assembly.text);
                 assert_eq!(heard.ok(), (!panics).then(|| "heard".to_string()));
             }
             assert!(forgotten.recv_timeout(Duration::from_secs(2)).unwrap());
@@ -1087,6 +1142,6 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         assert!(engine.calls().is_empty());
         drop(earlier);
-        assert_eq!(worker.finish(audio).unwrap().text, "hello");
+        assert_eq!(worker.finish(audio, &[]).unwrap().text, "hello");
     }
 }

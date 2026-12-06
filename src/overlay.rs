@@ -353,11 +353,18 @@ fn apply(widgets: &Widgets, event: UiEvent) {
 
 /// Shows live text while listening, widening the capsule to fit it.
 fn show_text(widgets: &Widgets, text: String) {
+    if !matches!(widgets.view.borrow().mode, Mode::Listening { .. }) {
+        return;
+    }
+    // The text went away, as when a preview turned out to be a noise.
+    if text.is_empty() {
+        if !widgets.view.borrow().text.is_empty() {
+            clear_text(widgets);
+        }
+        return;
+    }
     let width = {
         let mut view = widgets.view.borrow_mut();
-        if !matches!(view.mode, Mode::Listening { .. }) || text.is_empty() {
-            return;
-        }
         let (text_width, _) = widgets.live.create_pango_layout(Some(&text)).pixel_size();
         // Never narrower within a recording, so a revised tail does not make it jump.
         view.width = view.width.max(capsule_width(text_width));

@@ -186,7 +186,8 @@ impl Controller {
         // First, so the worker starts no preview that the last transcription would wait for.
         worker.quiet();
         let pcm = recorder.finish();
-        // Read again, so a correction added while recording still applies to this dictation.
+        // Read again, so a term or a correction added while recording still applies to this
+        // dictation.
         let dictionary = Dictionary::load().unwrap_or_else(|err| {
             eprintln!("pickscribe: {err:#}");
             dictionary
@@ -194,7 +195,7 @@ impl Controller {
         let focus = output::Focus::capture();
         self.show(UiEvent::Thinking { raw });
         self.hub.set_state(State::Thinking, raw);
-        let outcome = match self.heard(worker, pcm) {
+        let outcome = match self.heard(worker, pcm, &dictionary) {
             Ok(heard) => self.process(heard, &dictionary, raw, stopped, &focus, &lock),
             Err(notice) => Outcome::notice(notice),
         };
@@ -206,13 +207,18 @@ impl Controller {
     }
 
     /// Waits for the part in progress and the tail, after the speech checks.
-    fn heard(&self, worker: live::Worker, pcm: Vec<f32>) -> Result<Heard, &'static str> {
+    fn heard(
+        &self,
+        worker: live::Worker,
+        pcm: Vec<f32>,
+        dictionary: &Dictionary,
+    ) -> Result<Heard, &'static str> {
         if pcm.len() < MIN_SAMPLES || audio::peak_window_rms(&pcm) < MIN_SPEECH_RMS {
             return Err(NO_SPEECH);
         }
         let audio_ms = pcm.len() as u64 * 1000 / u64::from(SAMPLE_RATE);
         let started = Instant::now();
-        match worker.finish(pcm) {
+        match worker.finish(pcm, &dictionary.terms()) {
             Ok(assembly) if assembly.text.is_empty() => Err(NO_SPEECH),
             Ok(assembly) => Ok(Heard {
                 assembly,
