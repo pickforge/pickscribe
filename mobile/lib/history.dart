@@ -31,7 +31,7 @@ class HistoryItem {
   /// The package of the app that had the text field.
   final String? app;
 
-  /// False when the text could not be inserted, null until the bubble reports back.
+  /// False when the text could not be inserted. Null in items from before this was recorded.
   final bool? delivered;
 
   HistoryItem copyWith({bool? delivered}) => HistoryItem(
@@ -124,13 +124,6 @@ class HistoryStore extends ChangeNotifier {
       _torn = true;
       rethrow;
     }
-  }
-
-  Future<void> markDelivered(String id, bool delivered) {
-    final index = _items.indexWhere((item) => item.id == id);
-    if (index < 0) return Future.value();
-    _items[index] = _items[index].copyWith(delivered: delivered);
-    return _rewrite();
   }
 
   Future<void> remove(String id) {

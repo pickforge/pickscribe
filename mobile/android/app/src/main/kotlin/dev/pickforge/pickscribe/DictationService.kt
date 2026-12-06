@@ -302,7 +302,7 @@ class DictationService : AccessibilityService(), Bubble.Actions {
     private fun keep(id: String?, inserted: Boolean) {
         val mine = session
         val report = { saved: Boolean ->
-            if (!inserted && mine == session && state == State.IDLE) {
+            if (!inserted && mine == session) {
                 say(if (saved) R.string.paste_failed else R.string.paste_failed_unsaved)
             }
         }

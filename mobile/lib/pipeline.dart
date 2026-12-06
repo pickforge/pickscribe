@@ -66,6 +66,7 @@ class Pipeline {
   Future<void> _suspensions = Future.value();
   bool _warmWaits = false;
   Completer<void>? _idle;
+  int _begins = 0;
 
   void listen() => pipelineChannel.setMethodCallHandler((call) async {
     final args = call.arguments as Map?;
@@ -144,11 +145,10 @@ class Pipeline {
         await (_idle ??= Completer()).future;
       }
       _tidy();
-      final live = _liveGone;
-      final queue = _queue;
-      await Future.wait([live, queue]);
-      // A dictation that began and ended meanwhile left new work to wait for.
-      if (!_busy && identical(live, _liveGone) && identical(queue, _queue)) return;
+      final begins = _begins;
+      await Future.wait([_liveGone, _queue]);
+      // A dictation that began meanwhile, even one that has ended, left new work to wait for.
+      if (begins == _begins) return;
     }
   }
 
@@ -169,6 +169,7 @@ class Pipeline {
   /// Android's thermal status, which lowers the Whisper thread count on a hot phone.
   void begin(int session, {int thermal = 0}) {
     _staged = null;
+    _begins++;
     final model = _currentModel();
     if (model is StreamingModel) {
       _recording = null;

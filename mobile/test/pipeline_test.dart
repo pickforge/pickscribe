@@ -639,6 +639,20 @@ void main() {
       expect((await pipeline.finish(33, tone(0.1)))['text'], 'Whisper.');
     });
 
+    test('two waits for settled at once both end', () async {
+      await useStreaming();
+      pipeline.warm();
+      await pumpEventQueue();
+      await Future.wait([pipeline.settled(), pipeline.settled()])
+          .timeout(const Duration(seconds: 5));
+      final work = Completer<void>();
+      final done = pipeline.suspend(() => work.future);
+      await Future.wait([pipeline.settled(), pipeline.settled()])
+          .timeout(const Duration(seconds: 5));
+      work.complete();
+      await done;
+    });
+
     test('settled waits for a dictation that began and was cancelled meanwhile', () async {
       await useStreaming();
       final work = Completer<void>();
