@@ -18,6 +18,8 @@ const SETTLED_FRAMES: usize = 10;
 const PADDING: usize = 6_400;
 /// A recording with nothing louder than this is silence, even with no contrast in it.
 const SILENCE: f32 = -50.0;
+/// The last two seconds, where a pause shows even after long speech with none.
+const RECENT_FRAMES: usize = 66;
 
 #[derive(Default)]
 pub struct SpeechLevels {
@@ -29,10 +31,18 @@ impl SpeechLevels {
     pub fn add(&mut self, audio: &[f32]) {
         let mut start = self.levels.len() * FRAME;
         while start + FRAME <= audio.len() {
-            let sum: f32 = audio[start..start + FRAME].iter().map(|s| s * s).sum();
-            self.levels
-                .push(10.0 * (sum / FRAME as f32 + 1e-10).log10());
+            self.levels.push(level(&audio[start..start + FRAME]));
             start += FRAME;
+        }
+    }
+
+    /// Measures the end of a finished recording too, which may not fill a frame.
+    pub fn add_rest(&mut self, audio: &[f32]) {
+        self.add(audio);
+        if let Some(rest) = audio.get(self.levels.len() * FRAME..)
+            && !rest.is_empty()
+        {
+            self.levels.push(level(rest));
         }
     }
 
@@ -59,10 +69,11 @@ impl SpeechLevels {
         if self.levels.len() < 33 {
             return None;
         }
-        let mut sorted = self.levels.clone();
-        sorted.sort_by(f32::total_cmp);
-        let quiet = sorted[sorted.len() / 10];
-        let loud = sorted[sorted.len() * 9 / 10];
+        let (quiet, loud) = spread(&self.levels);
+        // A pause after long speech is too small a share of the recording to show in it, so
+        // the last seconds count on their own too.
+        let recent = self.levels.len().saturating_sub(RECENT_FRAMES);
+        let quiet = quiet.min(spread(&self.levels[recent..]).0);
         if loud - quiet < 15.0 {
             return (loud < SILENCE).then_some(SILENCE);
         }
@@ -71,16 +82,18 @@ impl SpeechLevels {
 
     /// Where to end the part that starts at sample `start`, or `None` to keep listening. A
     /// part ends in the middle of the first long pause after `MIN_PART`, or at its quietest
-    /// moment once it reaches `MAX_PART`.
+    /// moment once it reaches `MAX_PART`. No part is longer than `MAX_PART`, even when much
+    /// more audio waits.
     pub fn cut(&self, start: usize) -> Option<usize> {
         let first = start / FRAME;
         let len = self.levels.len();
         if len.saturating_sub(first) * FRAME < MIN_PART {
             return None;
         }
+        let limit = len.min(first + MAX_PART / FRAME);
         if let Some(threshold) = self.threshold() {
             let mut quiet = 0;
-            let levels = self.levels.iter().enumerate();
+            let levels = self.levels.iter().enumerate().take(limit);
             for (i, level) in levels.skip(first + MIN_PART / FRAME) {
                 quiet = if *level < threshold { quiet + 1 } else { 0 };
                 if quiet == PAUSE_FRAMES {
@@ -91,16 +104,16 @@ impl SpeechLevels {
         if (len - first) * FRAME < MAX_PART {
             return None;
         }
-        Some(self.quietest(first + MIN_PART / FRAME, len) * FRAME)
+        Some(self.quietest(first + MIN_PART / FRAME, limit) * FRAME)
     }
 
-    /// The speech in samples `start` to `end`, with a little quiet kept around it, or `None`
-    /// when that span is silent. Without a clear threshold, the whole span counts as speech.
-    pub fn speech(&self, start: usize, end: usize) -> Option<(usize, usize)> {
+    /// From the first to the last loud moment in samples `start` to `end`, or `None` when
+    /// that span is silent. Without a clear threshold, the whole span counts.
+    pub fn voiced(&self, start: usize, end: usize) -> Option<(usize, usize)> {
         let Some(threshold) = self.floor() else {
             return Some((start, end));
         };
-        let last = (end / FRAME).min(self.levels.len());
+        let last = end.div_ceil(FRAME).min(self.levels.len());
         let mut span: Option<(usize, usize)> = None;
         let levels = self.levels.iter().enumerate().take(last);
         for (i, level) in levels.skip(start / FRAME) {
@@ -109,14 +122,16 @@ impl SpeechLevels {
             }
         }
         let (from, to) = span?;
-        let speech_end = if to == last {
-            end
-        } else {
-            to * FRAME + PADDING
-        };
+        Some(((from * FRAME).max(start), (to * FRAME).min(end)))
+    }
+
+    /// The speech in samples `start` to `end`, with a little quiet kept around it, or `None`
+    /// when that span is silent.
+    pub fn speech(&self, start: usize, end: usize) -> Option<(usize, usize)> {
+        let (from, to) = self.voiced(start, end)?;
         Some((
-            (from * FRAME).saturating_sub(PADDING).max(start),
-            speech_end.min(end),
+            from.saturating_sub(PADDING).max(start),
+            (to + PADDING).min(end),
         ))
     }
 
@@ -165,6 +180,18 @@ impl SpeechLevels {
         }
         best + WINDOW / 2
     }
+}
+
+fn level(frame: &[f32]) -> f32 {
+    let sum: f32 = frame.iter().map(|s| s * s).sum();
+    10.0 * (sum / frame.len() as f32 + 1e-10).log10()
+}
+
+/// The levels a tenth and nine tenths of the way up from the quietest frame.
+fn spread(levels: &[f32]) -> (f32, f32) {
+    let mut sorted = levels.to_vec();
+    sorted.sort_by(f32::total_cmp);
+    (sorted[sorted.len() / 10], sorted[sorted.len() * 9 / 10])
 }
 
 /// Builds test audio from (seconds, loud) spans: loud spans are a tone near -20 dB, quiet ones
@@ -313,6 +340,46 @@ mod tests {
         assert_eq!(levels.threshold(), None);
         assert_eq!(levels.speech(0, audio.len()), Some((0, audio.len())));
         assert!(!levels.settled(0));
+    }
+
+    #[test]
+    fn a_pause_after_long_speech_with_none_is_found() {
+        let audio = recording(&[(10.0, true), (0.6, false)]);
+        let levels = measure(&audio);
+        assert!(levels.settled(0));
+        let cut = levels.cut(0).unwrap();
+        assert!((seconds(cut) - 10.27).abs() < 0.05, "{}", seconds(cut));
+        let (from, to) = levels.voiced(0, audio.len()).unwrap();
+        assert_eq!(from, 0);
+        assert!((seconds(to) - 10.0).abs() < 0.05, "{}", seconds(to));
+    }
+
+    #[test]
+    fn no_part_is_longer_than_the_limit_when_much_audio_waits() {
+        let audio = recording(&[(40.0, true), (1.0, false), (5.0, true)]);
+        let levels = measure(&audio);
+        let cut = levels.cut(0).unwrap();
+        assert!(
+            seconds(cut) > 4.0 && seconds(cut) <= 25.0,
+            "{}",
+            seconds(cut)
+        );
+    }
+
+    #[test]
+    fn the_end_of_a_recording_counts_even_when_it_does_not_fill_a_frame() {
+        let mut audio = recording(&[(1.2, false), (1.8, true), (0.9, false)]);
+        let quiet_end = audio.len();
+        assert_eq!(quiet_end % FRAME, 0);
+        audio.extend(recording(&[(0.029, true)]));
+        let mut levels = measure(&audio);
+        assert!(!levels.has_speech(quiet_end, audio.len()));
+        levels.add_rest(&audio);
+        assert!(levels.has_speech(quiet_end, audio.len()));
+        assert_eq!(
+            levels.speech(quiet_end, audio.len()).unwrap().1,
+            audio.len()
+        );
     }
 
     #[test]

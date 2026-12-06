@@ -180,8 +180,9 @@ impl Controller {
             raw,
             ..
         } = recording;
-        let pcm = recorder.finish();
+        // First, so the worker starts no preview that the last transcription would wait for.
         worker.quiet();
+        let pcm = recorder.finish();
         let focus = output::Focus::capture();
         self.show(UiEvent::Thinking { raw });
         self.hub.set_state(State::Thinking, raw);
