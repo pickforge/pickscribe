@@ -172,8 +172,12 @@ class ModelManager extends ChangeNotifier {
   ModelManager(Directory support) : dir = Directory('${support.path}/models') {
     dir.createSync(recursive: true);
     // A download that the system killed leaves its partial file behind.
-    for (final entry in dir.listSync(recursive: true)) {
-      if (entry is File && entry.path.endsWith('.part')) entry.deleteSync();
+    try {
+      for (final entry in dir.listSync(recursive: true)) {
+        if (entry is File && entry.path.endsWith('.part')) entry.deleteSync();
+      }
+    } on FileSystemException {
+      // The next download of that model writes over the file.
     }
   }
 

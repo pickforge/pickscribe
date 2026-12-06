@@ -327,12 +327,10 @@ void main() {
       await useStreaming();
       pipeline.begin(22);
       await pumpEventQueue();
-      pipeline.release();
-      await pumpEventQueue();
+      await pipeline.release();
       expect(live.disposed, isFalse);
       await pipeline.finish(22, Float32List(0));
-      pipeline.release();
-      await pumpEventQueue();
+      await pipeline.release();
       expect(live.disposed, isTrue);
     });
 

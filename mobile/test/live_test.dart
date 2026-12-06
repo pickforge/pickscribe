@@ -89,6 +89,17 @@ void main() {
       ]);
     });
 
+    test('a stream that cannot start fails the finish that follows', () {
+      worker = liveWorker(replies.add, open: (_) => throw StateError('broken'), close: () {});
+      worker(('start', 1, 'pt'));
+      worker(('audio', 1, pcm));
+      worker(('finish', 1));
+      expect(replies, [
+        ('error', 1, 'Transcription failed: Bad state: broken'),
+        ('error', 1, 'Transcription failed: Bad state: broken'),
+      ]);
+    });
+
     test('a failure at finish is reported once', () {
       worker(('start', 1, 'pt'));
       streams.single.fails = true;

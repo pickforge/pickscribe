@@ -98,10 +98,13 @@ class Pipeline {
     _liveAt(models.dirOf(model).path).ignore();
   }
 
-  /// Frees the streaming model for a screen that loads its own copy. The next dictation or
-  /// bubble loads it again.
-  void release() {
-    if (_dictation == null) _freeLive();
+  /// Frees the streaming model for a screen that loads its own copy, and completes when a
+  /// load in progress has ended. The next dictation or bubble loads the model again.
+  Future<void> release() async {
+    if (_dictation != null) return;
+    final live = _live;
+    _freeLive();
+    await live?.then((_) {}, onError: (Object _) {});
   }
 
   /// Starts recording [session] and loads the model while the user speaks. [thermal] is
@@ -265,11 +268,12 @@ class Pipeline {
 
   // Whisper and the streaming model together would hold about 2 GB.
   void _freeWhisper() {
-    _enqueue((job) async {
+    // Not through _enqueue, so a cancel cannot skip it.
+    _queue = _queue.then((_) {
       _model?.dispose();
       _model = null;
       _loadedPath = null;
-    }).ignore();
+    });
   }
 
   void _beginLive(int session, String dir) {
@@ -342,6 +346,7 @@ class Pipeline {
       if (_dictation != dictation) throw _cancelled();
       transcript = await engine.finish(dictation.session);
     } on LiveCancelled {
+      if (_dictation == dictation) _dictation = null;
       throw _cancelled();
     } on PlatformException {
       rethrow;

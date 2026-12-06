@@ -74,7 +74,7 @@ class _SpeedTestScreenState extends State<SpeedTestScreen> {
     final manager = services.models;
     setState(() => _busy = true);
     // The test loads its own copy of each model, and two copies may not fit in memory.
-    services.pipeline.release();
+    await services.pipeline.release();
     for (final model in models.where(manager.isDownloaded)) {
       switch (model) {
         case WhisperModel():

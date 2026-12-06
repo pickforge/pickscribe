@@ -110,6 +110,8 @@ class LiveEngine implements LiveTranscriber {
   /// Frees the model. The isolate ends once it has handled the messages before this one.
   @override
   void dispose() {
+    // A finish after this point fails at once, since no reply can arrive.
+    _exited = true;
     _inbox.send(('dispose',));
     _replies.close();
     for (final done in _finishing.values) {
@@ -261,8 +263,8 @@ void Function(Object? message) liveWorker(
       switch (message) {
         case ('start', final int id, final String language):
           drop();
-          stream = open(language);
           session = id;
+          stream = open(language);
           shown = '';
         case ('audio', final int id, final Float32List pcm) when id == session:
           final text = stream!.add(pcm);
@@ -285,10 +287,12 @@ void Function(Object? message) liveWorker(
           close();
       }
     } catch (error) {
-      failed = session;
-      failure = 'Transcription failed: $error';
+      final id = session;
       drop();
-      if (failed != null) send(('error', failed!, failure));
+      if (id == null) return;
+      failed = id;
+      failure = 'Transcription failed: $error';
+      send(('error', id, failure));
     }
   };
 }
