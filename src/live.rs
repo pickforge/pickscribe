@@ -159,8 +159,7 @@ impl Session {
                     Ok(heard) => heard.map(|heard| heard.text).unwrap_or_default(),
                     Err(err) => {
                         eprintln!("pickscribe: preview failed: {err:#}");
-                        let shown = self.preview.take();
-                        shown.map(|(_, text)| text).unwrap_or_default()
+                        self.newest().cloned().unwrap_or_default()
                     }
                 };
                 self.preview = Some((end, text));
@@ -183,13 +182,18 @@ impl Session {
 
     /// The finished parts and the newest text of the part in progress, for the capsule.
     pub fn live_text(&self) -> String {
+        join(self.texts.iter().chain(self.newest()))
+    }
+
+    /// The newest text of the part in progress, from the tail or a preview.
+    fn newest(&self) -> Option<&String> {
         let tail = self
             .tail
             .as_ref()
             .and_then(|tail| Some((tail.end, &tail.heard.as_ref()?.text)));
         let preview = self.preview.as_ref().map(|(end, text)| (*end, text));
         let newest = tail.into_iter().chain(preview).max_by_key(|(end, _)| *end);
-        join(self.texts.iter().chain(newest.map(|(_, text)| text)))
+        newest.map(|(_, text)| text)
     }
 
     /// Adds the rest of `recording`, the whole 16 kHz recording, and transcribes the tail
@@ -601,6 +605,40 @@ mod tests {
         let languages: Vec<_> = engine.calls().into_iter().map(|call| call.1).collect();
         let pt = Some("pt".to_string());
         assert_eq!(languages, [None, pt.clone(), None, pt]);
+    }
+
+    /// Answers the first call and fails the rest.
+    struct FailsLater(Mutex<bool>);
+
+    impl Engine for FailsLater {
+        fn transcribe(&self, _: &[f32], _: &str, _: Option<&str>) -> Result<Transcript> {
+            if std::mem::replace(&mut *self.0.lock().unwrap(), true) {
+                return Err(anyhow!("no memory"));
+            }
+            Ok(Transcript {
+                text: "ahead".into(),
+                doubtful: Vec::new(),
+                language: "pt".into(),
+            })
+        }
+    }
+
+    #[test]
+    fn a_failed_preview_keeps_the_text_of_the_tail() {
+        let audio = recording(&[(0.3, false), (1.5, true), (0.4, false), (3.0, true)]);
+        let engine = FailsLater(Mutex::new(false));
+        let mut session = Session::new(&[]);
+        let mut jobs = Vec::new();
+        for chunk in audio.chunks(1_600) {
+            session.extend(chunk);
+            while let Some(job) = session.next_job() {
+                session.run(job, &engine).unwrap();
+                jobs.push(std::mem::discriminant(&job));
+            }
+        }
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[1], std::mem::discriminant(&Job::Preview { end: 0 }));
+        assert_eq!(session.live_text(), "ahead");
     }
 
     /// Fails the first call and answers the rest.
