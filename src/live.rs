@@ -1,0 +1,526 @@
+//! Transcribes a recording in parts while the user speaks. A worker thread cuts the audio at
+//! pauses and transcribes each finished part, and the tail ahead of time when the user goes
+//! quiet, so the stop tap leaves only the part in progress and the tail.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use anyhow::{Result, anyhow};
+
+use crate::audio::SAMPLE_RATE;
+use crate::pauses::SpeechLevels;
+use crate::transcribe::{Transcript, vocabulary_prompt};
+
+/// How often the worker looks for new audio while it has nothing to do.
+const POLL: Duration = Duration::from_millis(50);
+/// Speech shorter than this is a scrap, not worth a part of its own.
+const MIN_SPAN: usize = SAMPLE_RATE as usize / 4;
+/// The end of the text so far that each part gets as context.
+const CONTEXT_CHARS: usize = 200;
+
+/// Speech to text, behind a trait so the parts logic runs in tests without a model.
+pub trait Engine: Send + Sync + 'static {
+    /// Transcribes 16 kHz mono audio. Without a language, the engine picks one and reports it.
+    fn transcribe(&self, pcm: &[f32], prompt: &str, language: Option<&str>) -> Result<Transcript>;
+}
+
+/// The text of a whole recording.
+#[derive(Debug, Default, PartialEq)]
+pub struct Assembly {
+    pub text: String,
+    pub doubtful: Vec<String>,
+    /// How many pieces of audio went to the engine for the final text.
+    pub parts: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Job {
+    /// Audio up to a pause, which no later speech changes.
+    Part { end: usize },
+    /// The audio so far, transcribed while the user is quiet in case the stop tap comes next.
+    Tail { end: usize },
+}
+
+/// A tail transcribed ahead of time. It is only right while no speech follows `end`.
+struct Tail {
+    start: usize,
+    end: usize,
+    heard: Option<Transcript>,
+}
+
+/// The parts logic of one recording, without threads.
+pub struct Session {
+    audio: Vec<f32>,
+    levels: SpeechLevels,
+    glossary: String,
+    /// Where the next part starts.
+    part_start: usize,
+    texts: Vec<String>,
+    doubtful: Vec<String>,
+    parts: usize,
+    tail: Option<Tail>,
+    /// Detected on the first transcription and reused for the rest of the recording.
+    language: Option<String>,
+}
+
+impl Session {
+    pub fn new(glossary: &[&str]) -> Self {
+        Self {
+            audio: Vec::new(),
+            levels: SpeechLevels::default(),
+            glossary: vocabulary_prompt(glossary),
+            part_start: 0,
+            texts: Vec::new(),
+            doubtful: Vec::new(),
+            parts: 0,
+            tail: None,
+            language: None,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.audio.len()
+    }
+
+    pub fn extend(&mut self, samples: &[f32]) {
+        self.audio.extend_from_slice(samples);
+        self.levels.add(&self.audio);
+    }
+
+    /// What to transcribe next, if anything, while the recording runs.
+    pub fn next_job(&self) -> Option<Job> {
+        if let Some(end) = self.levels.cut(self.part_start) {
+            return Some(Job::Part { end });
+        }
+        let since = self.tail.as_ref().map_or(self.part_start, |tail| tail.end);
+        self.levels.settled(since).then(|| Job::Tail {
+            end: self.levels.measured(),
+        })
+    }
+
+    pub fn run(&mut self, job: Job, engine: &impl Engine) -> Result<()> {
+        match job {
+            Job::Part { end } => self.part(end, engine),
+            Job::Tail { end } => {
+                let start = self.part_start;
+                let heard = self.transcribe(start, end, false, engine)?;
+                self.tail = Some(Tail { start, end, heard });
+                Ok(())
+            }
+        }
+    }
+
+    /// The finished parts and the tail transcribed ahead of time, for the capsule.
+    pub fn live_text(&self) -> String {
+        let tail = self.tail.as_ref().and_then(|tail| tail.heard.as_ref());
+        join(self.texts.iter().chain(tail.map(|heard| &heard.text)))
+    }
+
+    /// Adds the rest of `recording`, the whole 16 kHz recording, and transcribes the tail
+    /// unless the one transcribed ahead of time still holds.
+    pub fn finish(mut self, recording: &[f32], engine: &impl Engine) -> Result<Assembly> {
+        if let Some(rest) = recording.get(self.audio.len()..) {
+            self.extend(rest);
+        }
+        let (start, end) = (self.part_start, self.audio.len());
+        let ahead = self.tail.take().filter(|tail| {
+            tail.start == start
+                && !self.levels.has_speech(tail.end, end)
+                && (tail.heard.is_some() || !self.texts.is_empty())
+        });
+        let heard = match ahead {
+            Some(tail) => tail.heard,
+            None => self.transcribe(start, end, true, engine)?,
+        };
+        self.accept(heard);
+        Ok(Assembly {
+            text: join(self.texts.iter()),
+            doubtful: self.doubtful,
+            parts: self.parts,
+        })
+    }
+
+    fn part(&mut self, end: usize, engine: &impl Engine) -> Result<()> {
+        let start = std::mem::replace(&mut self.part_start, end);
+        // A tail transcribed in this same pause already holds the whole part.
+        let ahead = self.tail.take().filter(|tail| {
+            tail.start == start && tail.end >= end && !self.levels.has_speech(end, tail.end)
+        });
+        let heard = match ahead {
+            Some(tail) => tail.heard,
+            None => self.transcribe(start, end, false, engine)?,
+        };
+        self.accept(heard);
+        Ok(())
+    }
+
+    /// Transcribes the speech between `start` and `end`. Silent spans and scraps are skipped,
+    /// except a last one that would leave the recording with no text at all.
+    fn transcribe(
+        &mut self,
+        start: usize,
+        end: usize,
+        last: bool,
+        engine: &impl Engine,
+    ) -> Result<Option<Transcript>> {
+        let (from, to) = match self.levels.speech(start, end) {
+            Some((from, to)) if to - from >= MIN_SPAN => (from, to),
+            _ if last && self.texts.is_empty() && end > start => (start, end),
+            _ => return Ok(None),
+        };
+        let prompt = self.prompt();
+        let heard = engine.transcribe(&self.audio[from..to], &prompt, self.language.as_deref())?;
+        if self.language.is_none() {
+            self.language = Some(heard.language.clone());
+        }
+        Ok(Some(heard))
+    }
+
+    /// The glossary, then the end of the text so far, so the next part continues the sentence.
+    fn prompt(&self) -> String {
+        let text = join(self.texts.iter());
+        let skip = text.chars().count().saturating_sub(CONTEXT_CHARS);
+        let context: String = text.chars().skip(skip).collect();
+        join([&self.glossary, &context].into_iter())
+    }
+
+    fn accept(&mut self, heard: Option<Transcript>) {
+        let Some(heard) = heard else {
+            return;
+        };
+        self.parts += 1;
+        if !heard.text.is_empty() {
+            self.texts.push(heard.text);
+        }
+        for word in heard.doubtful {
+            if !self.doubtful.iter().any(|w| w.eq_ignore_ascii_case(&word)) {
+                self.doubtful.push(word);
+            }
+        }
+    }
+}
+
+fn join<'a>(texts: impl Iterator<Item = &'a String>) -> String {
+    texts
+        .map(|text| text.trim())
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Feeds a whole recording through the same parts as a live one, 100 ms at a time, as if the
+/// worker kept up with the microphone.
+pub fn replay(engine: &impl Engine, glossary: &[&str], pcm: &[f32]) -> Result<Assembly> {
+    let mut session = Session::new(glossary);
+    for chunk in pcm.chunks(SAMPLE_RATE as usize / 10) {
+        session.extend(chunk);
+        while let Some(job) = session.next_job() {
+            session.run(job, engine)?;
+        }
+    }
+    session.finish(pcm, engine)
+}
+
+/// Shared between the controller and the worker thread.
+struct Control {
+    cancelled: AtomicBool,
+    /// Open while live text may reach the capsule. Live text is sent with this held, so
+    /// nothing is shown once it is closed.
+    showing: Mutex<bool>,
+}
+
+impl Control {
+    fn close(&self) {
+        *self.showing.lock().unwrap_or_else(PoisonError::into_inner) = false;
+    }
+
+    fn show(&self, send: impl FnOnce()) {
+        let showing = self.showing.lock().unwrap_or_else(PoisonError::into_inner);
+        if *showing && !self.cancelled.load(Ordering::SeqCst) {
+            send();
+        }
+    }
+}
+
+/// The background transcription of one recording. Dropping it cancels the work: the part in
+/// progress runs out on its own thread and its result is dropped.
+pub struct Worker {
+    control: Arc<Control>,
+    stop: Option<Sender<Vec<f32>>>,
+    thread: Option<JoinHandle<Result<Option<Assembly>>>>,
+}
+
+impl Worker {
+    /// `source` returns the 16 kHz samples recorded from an index on, and `show` gets the
+    /// text so far after each transcription.
+    pub fn start<E: Engine>(
+        engine: Arc<E>,
+        session: Session,
+        source: impl FnMut(usize) -> Vec<f32> + Send + 'static,
+        show: impl Fn(String) + Send + 'static,
+    ) -> Self {
+        let control = Arc::new(Control {
+            cancelled: AtomicBool::new(false),
+            showing: Mutex::new(true),
+        });
+        let (stop, stopped) = mpsc::channel();
+        let shared = Arc::clone(&control);
+        let thread =
+            std::thread::spawn(move || work(&*engine, session, source, show, &shared, &stopped));
+        Self {
+            control,
+            stop: Some(stop),
+            thread: Some(thread),
+        }
+    }
+
+    /// Stops sending live text, for the stop tap.
+    pub fn quiet(&self) {
+        self.control.close();
+    }
+
+    /// Hands over the whole recording and waits for the part in progress and the tail.
+    pub fn finish(mut self, recording: Vec<f32>) -> Result<Assembly> {
+        self.quiet();
+        let thread = self.thread.take().ok_or_else(|| anyhow!("no worker"))?;
+        if let Some(stop) = self.stop.take() {
+            // A worker that already failed has hung up; joining reports why.
+            let _ = stop.send(recording);
+        }
+        match thread.join() {
+            Ok(Ok(Some(assembly))) => Ok(assembly),
+            Ok(Ok(None)) => Err(anyhow!("transcription was cancelled")),
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(anyhow!("transcription worker panicked")),
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.control.cancelled.store(true, Ordering::SeqCst);
+        self.control.close();
+    }
+}
+
+fn work<E: Engine>(
+    engine: &E,
+    mut session: Session,
+    mut source: impl FnMut(usize) -> Vec<f32>,
+    show: impl Fn(String),
+    control: &Control,
+    stopped: &Receiver<Vec<f32>>,
+) -> Result<Option<Assembly>> {
+    loop {
+        if control.cancelled.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        // The stop tap wins over any job that has not started yet.
+        match stopped.try_recv() {
+            Ok(recording) => return session.finish(&recording, engine).map(Some),
+            Err(TryRecvError::Disconnected) => return Ok(None),
+            Err(TryRecvError::Empty) => {}
+        }
+        let fresh = source(session.len());
+        session.extend(&fresh);
+        if let Some(job) = session.next_job() {
+            session.run(job, engine)?;
+            control.show(|| show(session.live_text()));
+            continue;
+        }
+        match stopped.recv_timeout(POLL) {
+            Ok(recording) => return session.finish(&recording, engine).map(Some),
+            Err(RecvTimeoutError::Disconnected) => return Ok(None),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pauses::recording;
+
+    /// Answers each call with the next text, and records the audio length and language asked.
+    struct Script {
+        texts: Vec<&'static str>,
+        calls: Mutex<Vec<(usize, Option<String>, String)>>,
+    }
+
+    impl Script {
+        fn new(texts: &[&'static str]) -> Self {
+            Self {
+                texts: texts.to_vec(),
+                calls: Mutex::default(),
+            }
+        }
+
+        fn calls(&self) -> Vec<(usize, Option<String>, String)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl Engine for Script {
+        fn transcribe(
+            &self,
+            pcm: &[f32],
+            prompt: &str,
+            language: Option<&str>,
+        ) -> Result<Transcript> {
+            let mut calls = self.calls.lock().unwrap();
+            let text = self.texts.get(calls.len()).copied().unwrap_or("extra");
+            calls.push((pcm.len(), language.map(String::from), prompt.to_string()));
+            Ok(Transcript {
+                text: text.to_string(),
+                doubtful: vec![format!("{text}?")],
+                language: language.unwrap_or("pt").to_string(),
+            })
+        }
+    }
+
+    fn drive(session: &mut Session, audio: &[f32], engine: &Script) {
+        let from = session.len();
+        for chunk in audio[from..].chunks(1_600) {
+            session.extend(chunk);
+            while let Some(job) = session.next_job() {
+                session.run(job, engine).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn parts_are_joined_in_order() {
+        let audio = recording(&[
+            (5.0, true),
+            (0.25, false),
+            (0.6, false),
+            (5.0, true),
+            (0.8, false),
+            (2.0, true),
+        ]);
+        let engine = Script::new(&["One,", "two", "three."]);
+        let assembly = replay(&engine, &["Pickforge"], &audio).unwrap();
+        assert_eq!(assembly.text, "One, two three.");
+        assert_eq!(assembly.doubtful, ["One,?", "two?", "three.?"]);
+        let calls = engine.calls();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].2, "Glossary: Pickforge.");
+        assert_eq!(calls[2].2, "Glossary: Pickforge. One, two");
+    }
+
+    #[test]
+    fn the_language_is_detected_once_and_reused() {
+        let audio = recording(&[(5.0, true), (0.8, false), (5.0, true), (0.8, false)]);
+        let engine = Script::new(&["one", "two", "three"]);
+        replay(&engine, &[], &audio).unwrap();
+        let languages: Vec<_> = engine.calls().into_iter().map(|call| call.1).collect();
+        assert_eq!(languages[0], None);
+        assert!(languages[1..].iter().all(|l| l.as_deref() == Some("pt")));
+    }
+
+    #[test]
+    fn a_tail_transcribed_ahead_of_time_is_used_when_no_speech_follows() {
+        let audio = recording(&[(1.0, false), (2.0, true), (0.4, false)]);
+        let engine = Script::new(&["ahead", "late"]);
+        let mut session = Session::new(&[]);
+        drive(&mut session, &audio, &engine);
+        assert_eq!(session.live_text(), "ahead");
+        let mut ended = audio.clone();
+        ended.extend(recording(&[(0.3, false)]));
+        let assembly = session.finish(&ended, &engine).unwrap();
+        assert_eq!(assembly.text, "ahead");
+        assert_eq!(engine.calls().len(), 1);
+    }
+
+    #[test]
+    fn a_tail_transcribed_ahead_of_time_is_dropped_when_speech_follows() {
+        let audio = recording(&[(1.0, false), (2.0, true), (0.4, false)]);
+        let engine = Script::new(&["ahead", "late"]);
+        let mut session = Session::new(&[]);
+        drive(&mut session, &audio, &engine);
+        let mut ended = audio.clone();
+        ended.extend(recording(&[(0.6, true), (0.1, false)]));
+        let assembly = session.finish(&ended, &engine).unwrap();
+        assert_eq!(assembly.text, "late");
+        assert_eq!(assembly.doubtful, ["late?"]);
+        let calls = engine.calls();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[1].0 > calls[0].0);
+    }
+
+    #[test]
+    fn a_tail_from_the_same_pause_serves_as_the_part() {
+        let audio = recording(&[(5.0, true), (1.0, false)]);
+        let engine = Script::new(&["whole", "never"]);
+        let mut session = Session::new(&[]);
+        drive(&mut session, &audio, &engine);
+        assert!(session.part_start > 5 * SAMPLE_RATE as usize);
+        let assembly = session.finish(&audio, &engine).unwrap();
+        assert_eq!(assembly.text, "whole");
+        assert_eq!(engine.calls().len(), 1);
+    }
+
+    /// Blocks inside the first call until the test lets it finish.
+    struct Gate {
+        entered: Mutex<Sender<()>>,
+        release: Mutex<Receiver<()>>,
+    }
+
+    impl Engine for Gate {
+        fn transcribe(&self, _: &[f32], _: &str, _: Option<&str>) -> Result<Transcript> {
+            self.entered.lock().unwrap().send(()).unwrap();
+            self.release.lock().unwrap().recv().unwrap();
+            Ok(Transcript {
+                text: "late".into(),
+                doubtful: Vec::new(),
+                language: "en".into(),
+            })
+        }
+    }
+
+    #[test]
+    fn cancel_drops_a_result_that_arrives_late() {
+        let (entered, started) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let engine = Arc::new(Gate {
+            entered: Mutex::new(entered),
+            release: Mutex::new(wait),
+        });
+        let audio = recording(&[(5.0, true), (1.0, false)]);
+        let (shown, live) = mpsc::channel();
+        let worker = Worker::start(
+            engine,
+            Session::new(&[]),
+            move |from| audio.get(from..).unwrap_or_default().to_vec(),
+            move |text| shown.send(text).unwrap(),
+        );
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(worker);
+        release.send(()).unwrap();
+        assert!(live.recv_timeout(Duration::from_millis(300)).is_err());
+    }
+
+    #[test]
+    fn the_worker_shows_live_text_and_finishes_with_the_tail() {
+        let audio = recording(&[(1.0, false), (2.0, true), (0.5, false)]);
+        let engine = Arc::new(Script::new(&["hello there"]));
+        let (shown, live) = mpsc::channel();
+        let source = audio.clone();
+        let worker = Worker::start(
+            Arc::clone(&engine),
+            Session::new(&[]),
+            move |from| source.get(from..).unwrap_or_default().to_vec(),
+            move |text| shown.send(text).unwrap(),
+        );
+        assert_eq!(
+            live.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "hello there"
+        );
+        let assembly = worker.finish(audio).unwrap();
+        assert_eq!(assembly.text, "hello there");
+        assert_eq!(engine.calls().len(), 1);
+    }
+}

@@ -5,9 +5,11 @@ mod control;
 mod dictionary;
 mod history;
 mod hotkey;
+mod live;
 mod mcp;
 mod output;
 mod overlay;
+mod pauses;
 mod pipeline;
 mod review;
 mod status;
@@ -170,7 +172,7 @@ fn daemon() -> Result<()> {
     let hub = Arc::new(Hub::default());
     let (commands, receiver) = mpsc::channel();
     let _instance_lock = control::listen(commands.clone(), Arc::clone(&hub))?;
-    let transcriber = Transcriber::load(&config)?;
+    let transcriber = Arc::new(Transcriber::load(&config)?);
     hotkey::spawn(commands);
     let (ui, events) = async_channel::unbounded();
     let level = audio::Level::default();
@@ -317,14 +319,16 @@ fn transcribe_file(path: &Path, clean: bool) -> Result<()> {
     let transcriber = Transcriber::load(&config)?;
     eprintln!("pickscribe: model loaded in {:?}", started.elapsed());
     let started = Instant::now();
-    let heard = transcriber.transcribe(&pcm, &dictionary.terms())?;
+    // The same parts as a live recording, so this checks what dictation does.
+    let heard = live::replay(&transcriber, &dictionary.terms(), &pcm)?;
     if !heard.doubtful.is_empty() {
         eprintln!("pickscribe: unsure about {} words", heard.doubtful.len());
     }
     let text = dictionary.apply(&heard.text);
     eprintln!(
-        "pickscribe: {:.1} s of audio transcribed in {:?}",
+        "pickscribe: {:.1} s of audio in {} parts transcribed in {:?}",
         pcm.len() as f32 / audio::SAMPLE_RATE as f32,
+        heard.parts,
         started.elapsed()
     );
     let text = if clean {

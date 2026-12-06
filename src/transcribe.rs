@@ -1,3 +1,5 @@
+use std::sync::{Mutex, PoisonError};
+
 use anyhow::{Context, Result, bail};
 use whisper_rs::{
     FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
@@ -12,11 +14,15 @@ pub struct Transcript {
     pub text: String,
     /// Words Whisper was unsure about, for the dictionary review.
     pub doubtful: Vec<String>,
+    pub language: String,
 }
 
-/// Keeps the Whisper model loaded on the GPU between recordings.
+/// Keeps the Whisper model and one decoding state loaded on the GPU between recordings.
 pub struct Transcriber {
     context: WhisperContext,
+    /// One state for every call. The lock lets the parts worker and the next recording share
+    /// it, one transcription at a time.
+    state: Mutex<WhisperState>,
     languages: Vec<String>,
     threads: usize,
 }
@@ -41,25 +47,35 @@ impl Transcriber {
         let context = WhisperContext::new_with_params(&config.whisper_model, params)
             .with_context(|| format!("cannot load {}", config.whisper_model.display()))?;
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+        let state = Mutex::new(context.create_state()?);
         Ok(Self {
             context,
+            state,
             languages: config.languages.clone(),
             threads,
         })
     }
 
-    /// Transcribes 16 kHz mono audio, spelling the glossary terms as given.
-    pub fn transcribe(&self, pcm: &[f32], glossary: &[&str]) -> Result<Transcript> {
-        let mut state = self.context.create_state()?;
-        let language = self.pick_language(&mut state, pcm)?;
+    /// Transcribes 16 kHz mono audio after `prompt`, which holds the glossary and the text
+    /// before it. Without a language, it picks one of the configured languages.
+    pub fn transcribe(
+        &self,
+        pcm: &[f32],
+        prompt: &str,
+        language: Option<&str>,
+    ) -> Result<Transcript> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let language = match language {
+            Some(language) => language,
+            None => self.pick_language(&mut state, pcm)?,
+        };
         let mut params = FullParams::new(SamplingStrategy::BeamSearch {
             beam_size: 5,
             patience: -1.0,
         });
         params.set_language(Some(language));
-        let prompt = vocabulary_prompt(glossary);
         if !prompt.is_empty() {
-            params.set_initial_prompt(&prompt);
+            params.set_initial_prompt(prompt);
         }
         params.set_n_threads(self.threads as i32);
         params.set_no_context(true);
@@ -93,6 +109,7 @@ impl Transcriber {
         Ok(Transcript {
             text: text.trim().to_string(),
             doubtful: doubtful_words(&tokens),
+            language: language.to_string(),
         })
     }
 
@@ -110,6 +127,12 @@ impl Transcriber {
                 .unwrap_or(0.0)
         };
         Ok(best_language(&self.languages, score))
+    }
+}
+
+impl crate::live::Engine for Transcriber {
+    fn transcribe(&self, pcm: &[f32], prompt: &str, language: Option<&str>) -> Result<Transcript> {
+        Transcriber::transcribe(self, pcm, prompt, language)
     }
 }
 
@@ -150,7 +173,7 @@ fn doubtful_words(tokens: &[(Vec<u8>, f32)]) -> Vec<String> {
 }
 
 /// Whisper copies the spelling it sees in the initial prompt.
-fn vocabulary_prompt(vocabulary: &[&str]) -> String {
+pub fn vocabulary_prompt(vocabulary: &[&str]) -> String {
     if vocabulary.is_empty() {
         return String::new();
     }
