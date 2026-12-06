@@ -22,7 +22,7 @@ class SettingsScreen extends StatelessWidget {
       builder: (context, _) {
         final system = services.system;
         final settings = services.settings.settings;
-        final model = modelByFile(settings.model);
+        final model = modelById(settings.model);
         final snoozed = system.bubble.snoozedUntil;
         final now = DateTime.now();
         return ListView(
@@ -336,9 +336,11 @@ class _LanguagesSheet extends StatelessWidget {
               children: [
                 Text('Languages', style: Theme.of(context).textTheme.titleLarge),
                 const SizedBox(height: 6),
-                const Text(
-                  'Each dictation uses the most likely of these.',
-                  style: TextStyle(color: Palette.muted),
+                Text(
+                  modelById(store.settings.model) is StreamingModel
+                      ? 'With more than one, the model picks from every language it knows.'
+                      : 'Each dictation uses the most likely of these.',
+                  style: const TextStyle(color: Palette.muted),
                 ),
                 const SizedBox(height: 16),
                 Wrap(

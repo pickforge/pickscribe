@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
@@ -23,16 +24,23 @@ class DictationService : AccessibilityService(), Bubble.Actions {
 
     private lateinit var prefs: BubblePrefs
     private lateinit var bubble: Bubble
+    private lateinit var caption: Caption
     private lateinit var pipeline: MethodChannel
     private val recorder = Recorder()
     private val main = Handler(Looper.getMainLooper())
 
-    // Sends the audio to the pipeline while the user speaks, so it can transcribe finished parts.
+    // Sends the audio to the pipeline while the user speaks, so a streaming model keeps up and
+    // Whisper can transcribe finished parts.
     private val streamAudio = object : Runnable {
         override fun run() {
             if (state != State.LISTENING) return
             val pcm = recorder.takeNew()
-            if (pcm.isNotEmpty()) pipeline.invokeMethod("audio", mapOf("session" to session, "pcm" to pcm))
+            if (pcm.isNotEmpty()) {
+                pipeline.invokeMethod(
+                    "audio",
+                    mapOf("session" to session, "pcm" to pcm, "thermal" to thermalStatus()),
+                )
+            }
             main.postDelayed(this, STREAM_MS)
         }
     }
@@ -59,10 +67,22 @@ class DictationService : AccessibilityService(), Bubble.Actions {
     override fun onServiceConnected() {
         prefs = BubblePrefs(this)
         bubble = Bubble(this, prefs, this)
+        val wrap = WindowManager.LayoutParams.WRAP_CONTENT
+        caption = Caption(this, bubble.overlayParams(wrap, wrap))
+        // The caption follows a drag, the slide to the edge, a rotation, and a fold.
+        bubble.onMoved = { caption.place(bubble.frame, bubble.area) }
         prefs.listen(prefsListener)
         val engine = FlutterEngineCache.getInstance().get(PickScribeApplication.ENGINE_ID)
             ?: error("the Flutter engine starts with the application")
         pipeline = MethodChannel(engine.dartExecutor.binaryMessenger, PIPELINE_CHANNEL)
+        pipeline.setMethodCallHandler { call, result ->
+            if (call.method == "partial") {
+                showPartial(call.argument<Int>("session"), call.argument<String>("text"))
+                result.success(null)
+            } else {
+                result.notImplemented()
+            }
+        }
         refresh()
     }
 
@@ -84,6 +104,8 @@ class DictationService : AccessibilityService(), Bubble.Actions {
         finishWhenBegun = null
         // The system can unbind the service before it connects.
         if (::prefs.isInitialized) prefs.stopListening(prefsListener)
+        if (::pipeline.isInitialized) pipeline.setMethodCallHandler(null)
+        if (::caption.isInitialized) caption.remove()
         if (::bubble.isInitialized) bubble.destroy()
         super.onDestroy()
     }
@@ -104,7 +126,8 @@ class DictationService : AccessibilityService(), Bubble.Actions {
         logVisibility(app, hiddenBecause)
         if (hiddenBecause == null) {
             bubbleApp = app
-            bubble.show()
+            // The model loads now, so the first tap does not wait for it.
+            if (bubble.show()) pipeline.invokeMethod("warm", null)
         } else {
             bubble.hide()
         }
@@ -168,7 +191,7 @@ class DictationService : AccessibilityService(), Bubble.Actions {
         // The pipeline loads the model now, while the user speaks.
         pipeline.invokeMethod(
             "begin",
-            mapOf("session" to session),
+            mapOf("session" to session, "thermal" to thermalStatus()),
             object : MethodChannel.Result {
                 override fun success(result: Any?) {
                     if (mine != session || state == State.IDLE) return
@@ -211,7 +234,13 @@ class DictationService : AccessibilityService(), Bubble.Actions {
         val send = {
             pipeline.invokeMethod(
                 "finish",
-                mapOf("session" to mine, "pcm" to rest, "raw" to raw, "app" to app),
+                mapOf(
+                    "session" to mine,
+                    "pcm" to rest,
+                    "raw" to raw,
+                    "app" to app,
+                    "thermal" to thermalStatus(),
+                ),
                 object : MethodChannel.Result {
                     override fun success(result: Any?) {
                         if (mine == session) deliver(result as? Map<*, *>)
@@ -250,21 +279,52 @@ class DictationService : AccessibilityService(), Bubble.Actions {
         pipeline.invokeMethod("cancel", null)
     }
 
+    // The text so far from a streaming model, for the current dictation only.
+    private fun showPartial(forSession: Int?, text: String?) {
+        if (forSession != session || (state != State.LISTENING && state != State.THINKING)) return
+        bubble.removeHint()
+        caption.show(text.orEmpty(), bubble.frame, bubble.area)
+    }
+
     private fun deliver(result: Map<*, *>?) {
         val text = result?.get("text") as? String
         val id = result?.get("id") as? String
-        val saved = result?.get("saved") != false
         if (text.isNullOrBlank()) {
             say(R.string.nothing_heard)
         } else {
-            val inserted = TextInserter.insert(this, field, text)
-            if (!inserted) say(if (saved) R.string.paste_failed else R.string.paste_failed_unsaved)
-            if (id != null) pipeline.invokeMethod("delivered", mapOf("id" to id, "ok" to inserted))
+            keep(id, TextInserter.insert(this, field, text))
         }
         finish()
     }
 
+    // History takes the text only now, so a cancelled dictation is never stored. The answer
+    // says whether History kept it.
+    private fun keep(id: String?, inserted: Boolean) {
+        val mine = session
+        val report = { saved: Boolean ->
+            if (!inserted && mine == session) {
+                say(if (saved) R.string.paste_failed else R.string.paste_failed_unsaved)
+            }
+        }
+        if (id == null) {
+            report(false)
+            return
+        }
+        pipeline.invokeMethod(
+            "delivered",
+            mapOf("id" to id, "ok" to inserted),
+            object : MethodChannel.Result {
+                override fun success(result: Any?) = report(result == true)
+
+                override fun error(code: String, message: String?, details: Any?) = report(false)
+
+                override fun notImplemented() = report(false)
+            },
+        )
+    }
+
     private fun finish() {
+        caption.remove()
         field = null
         finishWhenBegun = null
         state = State.IDLE
@@ -272,13 +332,17 @@ class DictationService : AccessibilityService(), Bubble.Actions {
         refresh()
     }
 
-    private fun say(message: Int) = bubble.say(getString(message))
+    private fun say(message: Int) = say(getString(message))
 
-    private fun say(message: String) = bubble.say(message)
+    // A hint and the caption share the space beside the bubble.
+    private fun say(message: String) {
+        caption.remove()
+        bubble.say(message)
+    }
 
     companion object {
         const val PIPELINE_CHANNEL = "pickscribe/pipeline"
-        private const val STREAM_MS = 200L
+        private const val STREAM_MS = 100L
         private const val TAG = "PickScribe"
     }
 }

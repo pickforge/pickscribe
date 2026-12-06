@@ -346,7 +346,7 @@ class _StatusBanner extends StatelessWidget {
       builder: (context, _) {
         final system = services.system;
         if (!system.loaded) return const SizedBox.shrink();
-        final model = modelByFile(services.settings.settings.model);
+        final model = modelById(services.settings.settings.model);
         final missing = [
           if (!system.status.microphone) 'microphone',
           if (!system.status.service) 'bubble',

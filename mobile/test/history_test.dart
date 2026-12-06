@@ -43,12 +43,11 @@ void main() {
     expect((await reload()).items.map((item) => item.id), ['3', '1']);
   });
 
-  test('marks delivery, removes, restores, and clears', () async {
+  test('keeps the delivery flag, removes, restores, and clears', () async {
     final store = await reload();
     await store.add(_item('1', 100));
-    await store.add(_item('2', 200));
+    await store.add(_item('2', 200).copyWith(delivered: false));
     await store.add(_item('3', 300));
-    await store.markDelivered('2', false);
     expect((await reload()).items[1].delivered, isFalse);
 
     final removed = store.items[1];

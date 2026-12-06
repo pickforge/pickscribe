@@ -114,7 +114,7 @@ On Omarchy, `scripts/install` also installs a bar widget. Enable it once with `o
 
 ## Android
 
-The Android app in `mobile/` shows a bubble over the text field you type in. Tap the bubble, speak, and tap it again. Whisper transcribes on the phone, and the text goes in at the cursor. The app has no AI cleanup yet. Drag the bubble onto the X to snooze it or hide it in one app. Dropped anywhere else, it slides to the nearest side of the screen, so it never rests over the text. Password fields never show it.
+The Android app in `mobile/` shows a bubble over the text field you type in. Tap the bubble, speak, and tap it again. A streaming model transcribes on the phone while you speak, the text so far shows beside the bubble, and the final text goes in at the cursor. Whisper models still work, without the live text. The app has no AI cleanup yet. Drag the bubble onto the X to snooze it or hide it in one app. Dropped anywhere else, it slides to the nearest side of the screen, so it never rests over the text. Password fields never show it.
 
 The app has no release yet. To try it, set up the Android SDK with the NDK and [fvm](https://fvm.app), connect a phone, and run:
 
@@ -123,7 +123,7 @@ cd mobile
 fvm flutter run --release
 ```
 
-The setup screen asks for the microphone, the accessibility service that draws the bubble, and a Whisper model to download.
+The setup screen asks for the microphone, the accessibility service that draws the bubble, and a model to download.
 
 ## Commands
 
@@ -146,7 +146,7 @@ Audio never leaves your machine. With Right Alt, the transcript text and your di
 
 Recent dictations stay in `~/.local/share/pickscribe/history.jsonl`, readable only by you. Set `history_limit = 0` to keep none. Clipboard managers, such as Omarchy's clipboard history, keep their own copy of pasted text. See [SECURITY.md](SECURITY.md).
 
-The Android app in `mobile/` keeps audio and text on the phone. It pastes through the clipboard and leaves the text there, so a keyboard's clipboard history or a cross-device clipboard sync may keep a copy. See [SECURITY.md](SECURITY.md#android-app).
+The Android app in `mobile/` keeps audio and text on the phone, and never saves audio. Its only network traffic is model downloads from Hugging Face: Whisper models from [ggerganov/whisper.cpp](https://huggingface.co/ggerganov/whisper.cpp), and NVIDIA Nemotron 3.5 ASR streaming from [csukuangfj2/sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11](https://huggingface.co/csukuangfj2/sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11), under the [OpenMDW-1.1](https://openmdw.ai/license/1-1/) license. It pastes through the clipboard and leaves the text there, so a keyboard's clipboard history or a cross-device clipboard sync may keep a copy. See [SECURITY.md](SECURITY.md#android-app).
 
 ## Development
 

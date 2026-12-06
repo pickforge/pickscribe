@@ -66,13 +66,29 @@ class Bubble(
 
     private fun sizePx() = (prefs.sizeDp * density).toInt()
 
+    /** Where the bubble is on screen, for windows placed beside it. */
+    val frame get() = Rect(params.x, params.y, params.x + params.width, params.y + params.height)
+
+    /** Where the bubble may rest, which also holds the windows placed beside it. */
+    val area get() = restArea().let { Rect(it.left, it.top, it.right, it.bottom) }
+
+    /** Runs each time the bubble moves, so a window beside it can follow. */
+    var onMoved: (() -> Unit)? = null
+
     private fun dp(value: Int) = (value * density).toInt()
 
-    fun show() {
-        if (shown || menu != null) return
+    private fun moved() {
+        if (shown) windows.updateViewLayout(view, params)
+        onMoved?.invoke()
+    }
+
+    /** Shows the bubble. Returns true when it was hidden before. */
+    fun show(): Boolean {
+        if (shown || menu != null) return false
         applyPrefs()
         windows.addView(view, params)
         shown = true
+        return true
     }
 
     fun hide() {
@@ -162,7 +178,7 @@ class Bubble(
         val (x, y) = restPosition()
         params.x = x
         params.y = y
-        if (shown) windows.updateViewLayout(view, params)
+        moved()
     }
 
     /** Slides the bubble from ([x], [y]), where it was dropped or stopped, to its edge. */
@@ -174,7 +190,7 @@ class Bubble(
         // to go.
         params.x = x
         params.y = y
-        windows.updateViewLayout(view, params)
+        moved()
         if (x == restX && y == restY) return
         settle = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = SETTLE_MS
@@ -183,7 +199,7 @@ class Bubble(
                 val progress = it.animatedValue as Float
                 params.x = x + ((restX - x) * progress).roundToInt()
                 params.y = y + ((restY - y) * progress).roundToInt()
-                if (shown) windows.updateViewLayout(view, params)
+                moved()
             }
             start()
         }
@@ -226,7 +242,7 @@ class Bubble(
         label.postDelayed(hideHint, HINT_MS)
     }
 
-    private fun removeHint() {
+    fun removeHint() {
         hint?.let {
             it.removeCallbacks(hideHint)
             windows.removeView(it)
@@ -275,7 +291,7 @@ class Bubble(
                     if (dragging && shown) {
                         params.x = startX + dx.toInt()
                         params.y = startY + dy.toInt()
-                        windows.updateViewLayout(view, params)
+                        moved()
                         highlightTarget(isOverTarget())
                     }
                 }
@@ -441,7 +457,7 @@ class Bubble(
         hide()
     }
 
-    private fun overlayParams(width: Int, height: Int) = WindowManager.LayoutParams(
+    fun overlayParams(width: Int, height: Int) = WindowManager.LayoutParams(
         width,
         height,
         WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,

@@ -19,6 +19,7 @@ then reset this file.
 - Cleanup rewrites a dictated question instead of answering it. If the model answers anyway, the raw text is pasted.
 - Whisper now transcribes while you speak. The capsule shows the text heard so far, and the stop tap waits only for the last part, not for the whole recording.
 - An Android app in `mobile/` shows a dictation bubble over text fields and transcribes on the phone. It has no AI cleanup and no published release yet.
+- The Android app transcribes with NVIDIA Nemotron 3.5 ASR streaming while you speak, and shows the text so far beside the bubble. The stop tap waits only for the last half second of audio. Whisper models stay available, and they now use fewer threads on a hot phone.
 - The Android bubble rests against the left or right edge. Dropped in the middle, it slides to the nearest side, and it keeps its side and height when the phone rotates or a foldable opens.
 
 ## Internal/release changes

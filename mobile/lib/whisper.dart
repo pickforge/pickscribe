@@ -1,5 +1,6 @@
 import 'dart:ffi';
 import 'dart:isolate';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
@@ -35,10 +36,26 @@ typedef _SetAbortNative = Void Function(Pointer<Void>, Int32);
 typedef _SetAbort = void Function(Pointer<Void>, int);
 typedef _SupportedNative = Int32 Function();
 typedef _Supported = int Function();
+typedef _BigCoresNative = Int32 Function();
+typedef _BigCores = int Function();
 
 DynamicLibrary _open() => DynamicLibrary.open('libpickscribe_whisper.so');
 
 final _setAbort = _open().lookupFunction<_SetAbortNative, _SetAbort>('ps_set_abort');
+
+/// How many big cores the calling thread may run on, or 0 when the system does not say.
+int bigCores() => _open().lookupFunction<_BigCoresNative, _BigCores>('ps_big_cores')();
+
+/// The Whisper thread count for the [setting], the [bigCores] the app may use, and the
+/// thermal status from Android's PowerManager. More threads than big cores, or more than 3
+/// on a hot phone, made Whisper slower: 3 threads took 30 s, 4 took 37 s, and 6 took 79 s
+/// for the same clip on a throttled Galaxy Z Fold 6.
+int whisperThreads(int setting, {required int bigCores, required int thermal}) {
+  var threads = bigCores > 0 ? min(setting, bigCores) : setting;
+  // 2 is THERMAL_STATUS_MODERATE.
+  if (thermal >= 2) threads = min(threads, 3);
+  return max(threads, 1);
+}
 
 /// What `ps_transcribe` returns after an abort.
 const _cancelled = 5;
