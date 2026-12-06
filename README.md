@@ -6,7 +6,7 @@
 
 Dictation for Linux. Tap Right Alt, speak, and tap it again. PickScribe transcribes your speech on your own GPU, cleans the text with Claude, and pastes it into the app you are using. An [Android app](#android) is in development.
 
-A small capsule floats at the bottom of the screen while you dictate. It shows the sound waves while it listens and a moving pulse while it thinks. It never takes keyboard focus, and clicks pass through it.
+A small capsule floats at the bottom of the screen while you dictate. It shows the sound waves while it listens and a moving pulse while it thinks. While you speak, it also shows the end of the text heard so far, since Whisper transcribes during the recording and not only after it. It never takes keyboard focus, and clicks pass through it.
 
 | Shortcut | What it does |
 | --- | --- |

@@ -1,6 +1,6 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::audio::{self, Level, Recorder, SAMPLE_RATE};
@@ -9,16 +9,19 @@ use crate::config::{self, Config};
 use crate::control::Command;
 use crate::dictionary::Dictionary;
 use crate::history::{self, Item, Mode};
+use crate::live::{self, Assembly, Session};
 use crate::output;
 use crate::review;
 use crate::status::{Hub, State, Timings};
 use crate::transcribe::Transcriber;
 
-/// What the floating capsule shows.
+/// What the floating capsule shows. `Live` holds the end of the text heard so far while
+/// recording. It goes to the screen and nowhere else.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiEvent {
     Listening { raw: bool },
     Thinking { raw: bool },
+    Live(String),
     Hidden,
     Notice(String),
 }
@@ -30,6 +33,9 @@ const NO_SPEECH: &str = "No speech heard";
 
 struct Recording {
     recorder: Recorder,
+    /// Transcribes parts while the user speaks. Dropping it cancels that work.
+    worker: live::Worker,
+    dictionary: Dictionary,
     lock: LockMonitor,
     raw: bool,
     started: Instant,
@@ -54,7 +60,9 @@ impl Outcome {
 
 pub struct Controller {
     pub config: Config,
-    pub transcriber: Transcriber,
+    pub transcriber: Arc<Transcriber>,
+    /// Held by the worker of one recording at a time, until the transcriber forgot it.
+    pub turn: Arc<Mutex<()>>,
     pub ui: async_channel::Sender<UiEvent>,
     pub level: Level,
     pub hub: Arc<Hub>,
@@ -81,7 +89,9 @@ impl Controller {
                     // Taps made while the text was processed are stale.
                     discard_commands(&commands);
                 }
-                (Command::Cancel, Some(_)) => {
+                (Command::Cancel, Some(recording)) => {
+                    // Stops the worker before hiding, so no live text comes back.
+                    drop(recording);
                     self.show(UiEvent::Hidden);
                     self.hub.finished(None, false);
                 }
@@ -130,8 +140,26 @@ impl Controller {
                 if !raw && config::api_key().is_some() {
                     self.client.warm_up();
                 }
+                let dictionary = Dictionary::load().unwrap_or_else(|err| {
+                    eprintln!("pickscribe: {err:#}");
+                    Dictionary::default()
+                });
+                let captured = recorder.captured();
+                let ui = self.ui.clone();
+                let corrections = dictionary.clone();
+                let worker = live::Worker::start(
+                    Arc::clone(&self.transcriber),
+                    Arc::clone(&self.turn),
+                    Session::new(&dictionary.terms()),
+                    move |from| captured.since(from),
+                    move |text| {
+                        let _ = ui.send_blocking(UiEvent::Live(live_end(&corrections, &text)));
+                    },
+                );
                 Some(Recording {
                     recorder,
+                    worker,
+                    dictionary,
                     lock,
                     raw,
                     started: Instant::now(),
@@ -147,11 +175,30 @@ impl Controller {
 
     fn finish(&self, recording: Recording) {
         let stopped = Instant::now();
-        let pcm = recording.recorder.finish();
+        let Recording {
+            recorder,
+            worker,
+            dictionary,
+            lock,
+            raw,
+            ..
+        } = recording;
+        // First, so the worker starts no preview that the last transcription would wait for.
+        worker.quiet();
+        let pcm = recorder.finish();
+        // Read again, so a term or a correction added while recording still applies to this
+        // dictation.
+        let dictionary = Dictionary::load().unwrap_or_else(|err| {
+            eprintln!("pickscribe: {err:#}");
+            dictionary
+        });
         let focus = output::Focus::capture();
-        self.show(UiEvent::Thinking { raw: recording.raw });
-        self.hub.set_state(State::Thinking, recording.raw);
-        let outcome = self.process(&pcm, recording.raw, stopped, &focus, &recording.lock);
+        self.show(UiEvent::Thinking { raw });
+        self.hub.set_state(State::Thinking, raw);
+        let outcome = match self.heard(worker, pcm, &dictionary) {
+            Ok(heard) => self.process(heard, &dictionary, raw, stopped, &focus, &lock),
+            Err(notice) => Outcome::notice(notice),
+        };
         self.show(match outcome.notice {
             Some(notice) => UiEvent::Notice(notice.into()),
             None => UiEvent::Hidden,
@@ -159,44 +206,59 @@ impl Controller {
         self.hub.finished(outcome.timings, outcome.saved);
     }
 
+    /// Waits for the part in progress and the tail, after the speech checks.
+    fn heard(
+        &self,
+        worker: live::Worker,
+        pcm: Vec<f32>,
+        dictionary: &Dictionary,
+    ) -> Result<Heard, &'static str> {
+        if pcm.len() < MIN_SAMPLES || audio::peak_window_rms(&pcm) < MIN_SPEECH_RMS {
+            return Err(NO_SPEECH);
+        }
+        let audio_ms = pcm.len() as u64 * 1000 / u64::from(SAMPLE_RATE);
+        let started = Instant::now();
+        match worker.finish(pcm, &dictionary.terms()) {
+            Ok(assembly) if assembly.text.is_empty() => Err(NO_SPEECH),
+            Ok(assembly) => Ok(Heard {
+                assembly,
+                audio_ms,
+                transcribe_ms: millis(started.elapsed()),
+            }),
+            Err(err) => {
+                eprintln!("pickscribe: transcription failed: {err:#}");
+                Err("Transcription failed")
+            }
+        }
+    }
+
     fn process(
         &self,
-        pcm: &[f32],
+        heard: Heard,
+        dictionary: &Dictionary,
         raw: bool,
         stopped: Instant,
         focus: &output::Focus,
         lock: &LockMonitor,
     ) -> Outcome {
-        if pcm.len() < MIN_SAMPLES || audio::peak_window_rms(pcm) < MIN_SPEECH_RMS {
-            return Outcome::notice(NO_SPEECH);
-        }
-        let dictionary = Dictionary::load().unwrap_or_else(|err| {
-            eprintln!("pickscribe: {err:#}");
-            Dictionary::default()
-        });
-        let started = Instant::now();
-        let (transcript, doubtful) = match self.transcriber.transcribe(pcm, &dictionary.terms()) {
-            Ok(heard) if heard.text.is_empty() => return Outcome::notice(NO_SPEECH),
-            Ok(heard) => (dictionary.apply(&heard.text), heard.doubtful),
-            Err(err) => {
-                eprintln!("pickscribe: transcription failed: {err:#}");
-                return Outcome::notice("Transcription failed");
-            }
-        };
-        let transcribe_ms = millis(started.elapsed());
+        let Heard {
+            assembly,
+            audio_ms,
+            transcribe_ms,
+        } = heard;
+        let transcript = dictionary.apply(&assembly.text);
         let started = Instant::now();
         let (text, mode, notice) = if raw {
             (transcript.clone(), Mode::Raw, None)
         } else {
-            self.cleaned(&dictionary, &transcript)
+            self.cleaned(dictionary, &transcript)
         };
         let cleanup_ms = (!raw).then(|| millis(started.elapsed()));
         if text.is_empty() {
             return Outcome::notice(NO_SPEECH);
         }
-        let audio_ms = pcm.len() as u64 * 1000 / u64::from(SAMPLE_RATE);
         let mut item = Item::new(mode, text, transcript, audio_ms);
-        item.doubtful = doubtful;
+        item.doubtful = assembly.doubtful;
         let delivery = output::deliver(
             &item.text,
             focus,
@@ -212,7 +274,8 @@ impl Controller {
             mode,
         };
         eprintln!(
-            "pickscribe: {audio_ms} ms of audio, transcribed in {transcribe_ms} ms, cleanup {} ms, pasted after {} ms",
+            "pickscribe: {audio_ms} ms of audio in {} parts, {transcribe_ms} ms of transcription after the stop, cleanup {} ms, pasted after {} ms",
+            assembly.parts,
             cleanup_ms.unwrap_or(0),
             timings.total_ms
         );
@@ -289,6 +352,26 @@ impl Controller {
     fn show(&self, event: UiEvent) {
         let _ = self.ui.send_blocking(event);
     }
+}
+
+/// The transcript of a stopped recording, before the dictionary and cleanup.
+struct Heard {
+    assembly: Assembly,
+    audio_ms: u64,
+    /// Spent after the stop tap.
+    transcribe_ms: u64,
+}
+
+/// The capsule shows only the end of the text, with the dictionary corrections the pasted
+/// text will have.
+fn live_end(dictionary: &Dictionary, text: &str) -> String {
+    const SHOWN_CHARS: usize = 240;
+    let skip = text.chars().count().saturating_sub(SHOWN_CHARS);
+    let start = text
+        .char_indices()
+        .nth(skip)
+        .map_or(text.len(), |(at, _)| at);
+    dictionary.apply(&text[start..])
 }
 
 fn discard_commands(commands: &Receiver<Command>) {
