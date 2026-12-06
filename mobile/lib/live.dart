@@ -244,8 +244,9 @@ void _work((SendPort, String) setup) {
       out.send,
       open: (language) => _SherpaStream(recognizer, language),
       close: () {
-        recognizer.free();
+        // The port closes first, so the isolate ends even if the free fails.
         inbox.close();
+        recognizer.free();
       },
     ),
   );
@@ -296,8 +297,11 @@ void Function(Object? message) liveWorker(
         case ('cancel', final int id) when id == session:
           drop();
         case ('dispose',):
-          drop();
-          close();
+          try {
+            drop();
+          } finally {
+            close();
+          }
       }
     } catch (error) {
       final id = session;

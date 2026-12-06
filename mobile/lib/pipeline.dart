@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 
@@ -60,9 +61,11 @@ class Pipeline {
   Future<void> _liveGone = Future.value();
   _LiveDictation? _dictation;
 
-  // Above zero while a screen runs its own copies of the models.
+  // Above zero while a screen runs its own copies of the models, one screen at a time.
   int _suspended = 0;
+  Future<void> _suspensions = Future.value();
   bool _warmWaits = false;
+  Completer<void>? _idle;
 
   void listen() => pipelineChannel.setMethodCallHandler((call) async {
     final args = call.arguments as Map?;
@@ -108,35 +111,56 @@ class Pipeline {
       _warmWaits = true;
       return;
     }
+    _tidy();
     final model = _currentModel();
-    if (model is StreamingModel) {
-      _freeWhisper();
-      _liveAt(models.dirOf(model).path).ignore();
-      return;
-    }
-    // The streaming model must not stay loaded after a switch to Whisper.
-    _freeLive();
-    if (model == null) _freeWhisper();
+    if (model is StreamingModel) _liveAt(models.dirOf(model).path).ignore();
   }
 
   /// Runs [work] with no model loaded, for a screen that loads its own copies: two copies of
-  /// a model may not fit in memory. Until [work] ends, the bubble's warm-up loads nothing. A
-  /// dictation still loads its model, so it is never refused.
-  Future<T> suspend<T>(Future<T> Function() work) async {
-    _suspended++;
-    try {
-      if (_recording == null && _dictation == null) {
-        _freeWhisper();
-        await Future.wait([_freeLive(), _queue]);
+  /// a model may not fit in memory. One [work] runs at a time. Until it ends, the bubble's
+  /// warm-up loads nothing. A dictation is never refused: it loads its model, and frees it
+  /// again when it ends, so [work] calls [settled] before each model it loads.
+  Future<T> suspend<T>(Future<T> Function() work) {
+    final result = _suspensions.then((_) async {
+      _suspended++;
+      try {
+        await settled();
+        return await work();
+      } finally {
+        _suspended--;
+        if (_warmWaits) {
+          _warmWaits = false;
+          warm();
+        }
       }
-      return await work();
-    } finally {
-      _suspended--;
-      if (_suspended == 0 && _warmWaits) {
-        _warmWaits = false;
-        warm();
+    });
+    _suspensions = result.then((_) {}, onError: (Object _) {});
+    return result;
+  }
+
+  /// Completes when no dictation is in progress and the models that [_tidy] frees have left
+  /// memory: every model during [suspend].
+  Future<void> settled() async {
+    do {
+      while (_busy) {
+        await (_idle ??= Completer()).future;
       }
-    }
+      _tidy();
+      await Future.wait([_liveGone, _queue]);
+    } while (_busy);
+  }
+
+  bool get _busy => _recording != null || _dictation != null;
+
+  // Frees every loaded model that the next dictation will not use: all of them while a
+  // screen runs its own copies.
+  void _tidy() {
+    if (_busy) return;
+    _idle?.complete();
+    _idle = null;
+    final model = _suspended > 0 ? null : _currentModel();
+    if (model is! StreamingModel || models.dirOf(model).path != _livePath) _freeLive();
+    _freeWhisper(keep: model is WhisperModel ? models.fileOf(model).path : null);
   }
 
   /// Starts recording [session] and loads the model while the user speaks. [thermal] is
@@ -151,11 +175,13 @@ class Pipeline {
       return;
     }
     _dictation = null;
-    _freeLive();
+    final liveGone = _freeLive();
     // The recording keeps the model it began with, so a switch on the Models screen while
     // the user speaks does not cost the dictation.
     final path = model is WhisperModel ? models.fileOf(model).path : null;
     _recording = _Recording(session, path, bigCores: _countBigCores(), thermal: thermal);
+    // Not through _enqueue, so a cancel cannot let Whisper load beside the streaming model.
+    _queue = _queue.then((_) => liveGone);
     _enqueue((job) async {
       if (path != null) await _load(path);
     }).ignore();
@@ -185,9 +211,25 @@ class Pipeline {
     String? app,
     int? thermal,
   }) async {
+    try {
+      return await _finish(session, pcm, app, thermal);
+    } finally {
+      // A model that was deleted or replaced while the user spoke is freed now.
+      _tidy();
+    }
+  }
+
+  Future<Map<String, Object>> _finish(
+    int session,
+    Float32List pcm,
+    String? app,
+    int? thermal,
+  ) async {
+    // A cancel from here on drops the result, even when the transcription still ends well.
+    final cancels = _cancels;
     final dictation = _dictation;
     if (dictation != null && dictation.session == session) {
-      return _finishLive(dictation, pcm, app: app);
+      return _finishLive(dictation, pcm, cancels, app: app);
     }
     final recording = _recording;
     if (recording == null || recording.session != session) throw _cancelled();
@@ -204,15 +246,21 @@ class Pipeline {
       'PickScribe: ${settings.settings.model}, ${audioMs}ms audio in ${parts.length} parts, '
       '${clock.elapsedMilliseconds}ms after stop',
     );
-    return _keep(transcript, audioMs, app);
+    return _keep(transcript, audioMs, app, cancels);
   }
 
-  /// Applies the dictionary to [transcript] and adds it to History. A cancel that comes
-  /// during the write takes the text out of History again.
-  Future<Map<String, Object>> _keep(String transcript, int audioMs, String? app) async {
+  /// Applies the dictionary to [transcript] and adds it to History, unless a cancel came
+  /// after the stop tap, when [cancels] was read. A cancel that comes during the write takes
+  /// the text out of History again.
+  Future<Map<String, Object>> _keep(
+    String transcript,
+    int audioMs,
+    String? app,
+    int cancels,
+  ) async {
+    if (cancels != _cancels) throw _cancelled();
     final text = dictionary.dictionary.apply(transcript);
     if (text.trim().isEmpty) return {'text': ''};
-    final cancels = _cancels;
     final now = DateTime.now();
     final item = HistoryItem(
       id: now.microsecondsSinceEpoch.toString(),
@@ -251,6 +299,7 @@ class Pipeline {
     final kept = _kept;
     _kept = null;
     if (kept != null) _forget(kept).ignore();
+    _tidy();
   }
 
   // A cancelled dictation must not stay in History.
@@ -311,6 +360,8 @@ class Pipeline {
     } on WhisperException catch (error) {
       throw PlatformException(code: 'whisper', message: error.message);
     }
+    // A decode that was past its last abort check ends well after a cancel.
+    if (job <= _cancelledThrough) throw _cancelled();
     final text = transcription.text;
     if (text.isEmpty) return text;
     // The end of the text so far, so the next part continues the sentence.
@@ -334,10 +385,11 @@ class Pipeline {
     return model != null && models.isDownloaded(model) ? model : null;
   }
 
-  // Whisper and the streaming model together would hold about 2 GB.
-  void _freeWhisper() {
+  /// Frees Whisper, unless the loaded model is [keep]. Completes when it has gone.
+  Future<void> _freeWhisper({String? keep}) {
     // Not through _enqueue, so a cancel cannot skip it.
-    _queue = _queue.then((_) {
+    return _queue = _queue.then((_) {
+      if (_loadedPath == keep) return;
       _model?.dispose();
       _model = null;
       _loadedPath = null;
@@ -345,7 +397,6 @@ class Pipeline {
   }
 
   void _beginLive(int session, String dir) {
-    _freeWhisper();
     final dictation = _dictation = _LiveDictation(session);
     final live = dictation.live = _liveAt(dir);
     dictation.ready = live.then((engine) {
@@ -358,15 +409,20 @@ class Pipeline {
     dictation.ready.ignore();
   }
 
-  /// The streaming engine for the model in [dir], loading it on first use.
+  /// The streaming engine for the model in [dir], loading it on first use. Whisper and the
+  /// streaming model together would hold about 2 GB, so the load starts when Whisper and an
+  /// earlier engine have left memory.
   Future<LiveTranscriber> _liveAt(String dir) {
+    final whisperGone = _freeWhisper();
     final live = _live;
     if (live != null && _livePath == dir) return live;
-    _freeLive();
-    final loading = _live = _loadLive(dir).then((engine) {
-      engine.partials.listen(_showPartial);
-      return engine;
-    });
+    final liveGone = _freeLive();
+    final loading = _live = Future.wait([whisperGone, liveGone])
+        .then((_) => _loadLive(dir))
+        .then((engine) {
+          engine.partials.listen(_showPartial);
+          return engine;
+        });
     _livePath = dir;
     // A failed load is tried again at the next dictation.
     loading
@@ -408,7 +464,8 @@ class Pipeline {
 
   Future<Map<String, Object>> _finishLive(
     _LiveDictation dictation,
-    Float32List pcm, {
+    Float32List pcm,
+    int cancels, {
     String? app,
   }) async {
     dictation.add(pcm);
@@ -440,7 +497,7 @@ class Pipeline {
       'first text ${dictation.firstPartialMs ?? '-'}ms after begin, '
       '${stop.elapsedMilliseconds}ms after stop',
     );
-    return _keep(transcript, audioMs, app);
+    return _keep(transcript, audioMs, app, cancels);
   }
 
   Future<Transcriber> _load(String path) async {

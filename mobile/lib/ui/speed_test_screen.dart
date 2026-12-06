@@ -73,18 +73,22 @@ class _SpeedTestScreenState extends State<SpeedTestScreen> {
     final languages = services.settings.settings.languages;
     final manager = services.models;
     setState(() => _busy = true);
-    // A dictation uses fewer threads than the setting on a hot phone or with few big cores,
-    // so the test does the same.
-    final threads = whisperThreads(
-      _threads,
-      bigCores: bigCores(),
-      thermal: await services.system.bridge.thermal(),
-    );
     // The test loads its own copy of each model, and two copies may not fit in memory.
     await services.pipeline.suspend(() async {
       for (final model in models.where(manager.isDownloaded)) {
+        // A dictation that began during the test ends before the next model loads.
+        await services.pipeline.settled();
+        // A closed screen loads no more models.
+        if (!mounted) return;
         switch (model) {
           case WhisperModel():
+            // A dictation uses fewer threads than the setting on a hot phone or with few big
+            // cores, so the test does the same. The test itself can heat the phone.
+            final threads = whisperThreads(
+              _threads,
+              bigCores: bigCores(),
+              thermal: await services.system.bridge.thermal(),
+            );
             await _runWhisper(manager.fileOf(model).path, model, audio, name, languages, threads);
           case StreamingModel():
             await _runLive(manager.dirOf(model).path, model, audio, name, languages);

@@ -275,6 +275,21 @@ void main() {
     expect(reloaded.items, isEmpty);
   });
 
+  test('a decode that ends well after a cancel is still dropped', () async {
+    model = _NoAbort(['Tarde demais.'])..gate = Completer();
+    pipeline.begin(48);
+    stream(48, tone(2));
+    final finishing = pipeline.finish(48, tone(0.2));
+    finishing.ignore();
+    await pumpEventQueue();
+    expect(model.calls, hasLength(1));
+    pipeline.cancel();
+    model.gate!.complete();
+    await expectLater(finishing, cancelled);
+    await pumpEventQueue();
+    expect(history.items, isEmpty);
+  });
+
   test('a cancel before the bubble takes the result removes it from History', () async {
     model = FakeModel(['Primeiro.', 'Segundo.', 'Terceiro.']);
     pipeline.listen();
@@ -334,6 +349,21 @@ void main() {
     pipeline.audio(46, tone(2), thermal: 3);
     await pipeline.finish(46, tone(1));
     expect(model.calls.map((call) => call.threads), [6, 3]);
+  });
+
+  test('a Whisper model that is deleted after a switch to another is freed', () async {
+    final base = modelById('ggml-base.bin')! as WhisperModel;
+    await models.fileOf(base).writeAsString('model');
+    var disposed = false;
+    model = _DisposeSpy(['Whisper.'], () => disposed = true);
+    pipeline.begin(49);
+    stream(49, tone(1));
+    await pipeline.finish(49, tone(0.1));
+    await settings.update(settings.settings.copyWith(model: base.file));
+    await models.delete(whisperModel);
+    pipeline.warm();
+    await pumpEventQueue();
+    expect(disposed, isTrue);
   });
 
   test('a deleted Whisper model is freed when the bubble shows', () async {
@@ -469,9 +499,104 @@ void main() {
       await useStreaming();
       pipeline.begin(23);
       await pumpEventQueue();
-      await pipeline.suspend(() async {});
+      final suspended = pipeline.suspend(() async {});
+      await pumpEventQueue();
       expect(live.disposed, isFalse);
       await pipeline.finish(23, Float32List(0));
+      await suspended;
+    });
+
+    test('one suspended work runs at a time', () async {
+      final first = Completer<void>();
+      final order = <String>[];
+      final one = pipeline.suspend(() async {
+        order.add('first starts');
+        await first.future;
+        order.add('first ends');
+      });
+      final two = pipeline.suspend(() async => order.add('second starts'));
+      await pumpEventQueue();
+      expect(order, ['first starts']);
+      first.complete();
+      await Future.wait([one, two]);
+      expect(order, ['first starts', 'first ends', 'second starts']);
+    });
+
+    test('a dictation during suspended work frees its model when it ends', () async {
+      await useStreaming();
+      final work = Completer<void>();
+      final done = pipeline.suspend(() => work.future);
+      await pumpEventQueue();
+      pipeline.begin(26);
+      await pumpEventQueue();
+      expect(liveLoads, 1);
+      // The work waits for the dictation and for its model to go before its next model.
+      live.gone = Completer();
+      var settled = false;
+      pipeline.settled().then((_) => settled = true).ignore();
+      await pumpEventQueue();
+      expect(settled, isFalse);
+      await pipeline.finish(26, Float32List(0));
+      await pumpEventQueue();
+      expect(live.disposed, isTrue);
+      expect(settled, isFalse);
+      live.gone!.complete();
+      await pumpEventQueue();
+      expect(settled, isTrue);
+      work.complete();
+      await done;
+    });
+
+    test('suspended work starts after a dictation in progress', () async {
+      await useStreaming();
+      pipeline.begin(31);
+      await pumpEventQueue();
+      var ran = false;
+      final done = pipeline.suspend(() async => ran = true);
+      await pumpEventQueue();
+      expect(ran, isFalse);
+      pipeline.cancel();
+      await done;
+      expect(live.disposed, isTrue);
+    });
+
+    test('a streaming model that is deleted during a dictation is freed at its end', () async {
+      await useStreaming();
+      pipeline.begin(27);
+      await pumpEventQueue();
+      await models.delete(nemotron);
+      pipeline.warm();
+      expect(live.disposed, isFalse);
+      await pipeline.finish(27, Float32List(0));
+      await pumpEventQueue();
+      expect(live.disposed, isTrue);
+    });
+
+    test('each engine loads only after the other has left memory', () async {
+      final order = <String>[];
+      model = _DisposeSpy(['Whisper.', 'De novo.'], () => order.add('whisper freed'));
+      pipeline.begin(28);
+      stream(28, tone(1));
+      await pipeline.finish(28, tone(0.1));
+
+      await useStreaming();
+      pipeline.begin(29);
+      await pumpEventQueue();
+      order.add('streaming loads: $liveLoads');
+      await pipeline.finish(29, Float32List(0));
+      expect(order, ['whisper freed', 'streaming loads: 1']);
+
+      // The streaming engine takes time to leave: Whisper waits for it.
+      live.gone = Completer();
+      await settings.update(settings.settings.copyWith(model: whisperModel.file));
+      pipeline.begin(30);
+      stream(30, tone(1));
+      await pumpEventQueue();
+      expect(live.disposed, isTrue);
+      expect(loads, 1);
+      live.gone!.complete();
+      expect((await pipeline.finish(30, tone(0.1)))['text'], 'De novo.');
+      expect(loads, 2);
     });
 
     test('a deleted streaming model is freed when asked', () async {
@@ -491,17 +616,19 @@ void main() {
       final finishing = pipeline.finish(24, Float32List(1600));
       finishing.ignore();
       pipeline.cancel();
-      // A switch to Whisper and back starts a second load, which succeeds.
+      // A switch to Whisper and back asks for a second load. It waits for the first one to
+      // end, so two copies are never in memory, and then it succeeds.
       await settings.update(settings.settings.copyWith(model: whisperModel.file));
       pipeline.warm();
       liveLoaded = null;
       await settings.update(settings.settings.copyWith(model: nemotron.id));
       pipeline.warm();
       await pumpEventQueue();
-      expect(liveLoads, 2);
+      expect(liveLoads, 1);
       first.completeError(const LiveException('no memory'));
       await expectLater(finishing, throwsA(isA<PlatformException>()));
       await pumpEventQueue();
+      expect(liveLoads, 2);
       expect(live.disposed, isFalse);
       pipeline.begin(25);
       await pumpEventQueue();
@@ -593,6 +720,14 @@ void main() {
     expect(whisperThreads(6, bigCores: 0, thermal: 1), 6);
     expect(whisperThreads(0, bigCores: 0, thermal: 0), 1);
   });
+}
+
+/// A decode that is past its last abort check: it ends well after a cancel.
+class _NoAbort extends FakeModel {
+  _NoAbort(super.texts);
+
+  @override
+  void abort() {}
 }
 
 class _DisposeSpy extends FakeModel {
