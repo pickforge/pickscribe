@@ -1,3 +1,5 @@
+use std::sync::{Mutex, PoisonError};
+
 use anyhow::{Context, Result, bail};
 use whisper_rs::{
     FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
@@ -12,11 +14,16 @@ pub struct Transcript {
     pub text: String,
     /// Words Whisper was unsure about, for the dictionary review.
     pub doubtful: Vec<String>,
+    pub language: String,
 }
 
-/// Keeps the Whisper model loaded on the GPU between recordings.
+/// Keeps the Whisper model and one decoding state loaded on the GPU between recordings.
 pub struct Transcriber {
     context: WhisperContext,
+    /// One state for every call of a recording. The lock lets the parts worker and the next
+    /// recording share it, one transcription at a time. It is empty only after a state could
+    /// not be made.
+    state: Mutex<Option<WhisperState>>,
     languages: Vec<String>,
     threads: usize,
 }
@@ -41,25 +48,41 @@ impl Transcriber {
         let context = WhisperContext::new_with_params(&config.whisper_model, params)
             .with_context(|| format!("cannot load {}", config.whisper_model.display()))?;
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+        let state = Mutex::new(Some(context.create_state()?));
         Ok(Self {
             context,
+            state,
             languages: config.languages.clone(),
             threads,
         })
     }
 
-    /// Transcribes 16 kHz mono audio, spelling the glossary terms as given.
-    pub fn transcribe(&self, pcm: &[f32], glossary: &[&str]) -> Result<Transcript> {
-        let mut state = self.context.create_state()?;
-        let language = self.pick_language(&mut state, pcm)?;
+    /// Transcribes 16 kHz mono audio after `prompt`, which holds the glossary and the text
+    /// before it. Without a language, it picks one of the configured languages.
+    pub fn transcribe(
+        &self,
+        pcm: &[f32],
+        prompt: &str,
+        language: Option<&str>,
+    ) -> Result<Transcript> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = match state.as_mut() {
+            Some(state) => state,
+            None => state.insert(self.context.create_state()?),
+        };
+        let language = match language {
+            Some(language) => language,
+            None => self.pick_language(state, pcm)?,
+        };
+        // Not `set_initial_prompt`, which never frees its copy of the text.
+        let prompt = self.context.tokenize(prompt, prompt.len() + 1)?;
         let mut params = FullParams::new(SamplingStrategy::BeamSearch {
             beam_size: 5,
             patience: -1.0,
         });
         params.set_language(Some(language));
-        let prompt = vocabulary_prompt(glossary);
         if !prompt.is_empty() {
-            params.set_initial_prompt(&prompt);
+            params.set_tokens(&prompt);
         }
         params.set_n_threads(self.threads as i32);
         params.set_no_context(true);
@@ -93,23 +116,50 @@ impl Transcriber {
         Ok(Transcript {
             text: text.trim().to_string(),
             doubtful: doubtful_words(&tokens),
+            language: language.to_string(),
         })
     }
 
+    /// Replaces the decoding state, which holds the last text and audio, with a clean one, so
+    /// nothing of a recording stays in memory after it ends.
+    pub fn forget(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        // The old state goes first, so the GPU never holds two.
+        *state = None;
+        match self.context.create_state() {
+            Ok(clean) => *state = Some(clean),
+            Err(err) => eprintln!("pickscribe: cannot reset the decoder: {err}"),
+        }
+    }
+
     /// Picks the most likely of the configured languages. Free detection over all languages
-    /// mislabels short Portuguese clips as Spanish or Galician too often.
+    /// mislabels short Portuguese clips as Spanish or Galician too often. With no configured
+    /// language, it names the one Whisper detects, so the caller can keep it.
     fn pick_language(&self, state: &mut WhisperState, pcm: &[f32]) -> Result<&str> {
         if let [only] = self.languages.as_slice() {
             return Ok(only);
         }
         state.pcm_to_mel(pcm, self.threads)?;
-        let (_, probabilities) = state.lang_detect(0, self.threads)?;
+        let (detected, probabilities) = state.lang_detect(0, self.threads)?;
+        if self.languages.is_empty() {
+            return Ok(whisper_rs::get_lang_str(detected).unwrap_or("auto"));
+        }
         let score = |language: &str| {
             whisper_rs::get_lang_id(language)
                 .and_then(|id| probabilities.get(usize::try_from(id).ok()?).copied())
                 .unwrap_or(0.0)
         };
         Ok(best_language(&self.languages, score))
+    }
+}
+
+impl crate::live::Engine for Transcriber {
+    fn transcribe(&self, pcm: &[f32], prompt: &str, language: Option<&str>) -> Result<Transcript> {
+        Transcriber::transcribe(self, pcm, prompt, language)
+    }
+
+    fn forget(&self) {
+        Transcriber::forget(self);
     }
 }
 
@@ -150,7 +200,7 @@ fn doubtful_words(tokens: &[(Vec<u8>, f32)]) -> Vec<String> {
 }
 
 /// Whisper copies the spelling it sees in the initial prompt.
-fn vocabulary_prompt(vocabulary: &[&str]) -> String {
+pub fn vocabulary_prompt(vocabulary: &[&str]) -> String {
     if vocabulary.is_empty() {
         return String::new();
     }

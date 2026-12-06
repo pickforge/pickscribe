@@ -15,11 +15,20 @@ use crate::audio::Level;
 use crate::pipeline::UiEvent;
 
 const WIDTH: i32 = 216;
+/// With live text, the capsule grows up to this width.
+const MAX_WIDTH: i32 = 560;
+/// It grows in steps, so it does not resize with every word.
+const WIDTH_STEP: i32 = 48;
 const HEIGHT: i32 = 40;
 const BOTTOM_MARGIN: i32 = 64;
 const BARS: usize = 22;
 const BAR_WIDTH: f64 = 3.0;
 const BAR_GAP: f64 = 3.0;
+/// Next to live text, the waveform keeps the newest bars at the left.
+const COMPACT_BARS: usize = 14;
+const COMPACT_LEFT: f64 = 16.0;
+const TEXT_LEFT: i32 = 108;
+const TEXT_RIGHT: i32 = 20;
 /// The waveform scrolls at a fixed rate whatever the monitor refresh rate is.
 const SAMPLE_EVERY_US: i64 = 33_000;
 const NOTICE_TIME: Duration = Duration::from_millis(2600);
@@ -85,10 +94,11 @@ impl Theme {
         let (r, g, b) = self.text;
         format!(
             "window.pickscribe {{ background: transparent; }}\n\
-             label.notice {{ color: rgb({}, {}, {}); font-family: 'Geist', 'Inter', sans-serif; font-size: 12px; }}",
-            (r * 255.0).round(),
-            (g * 255.0).round(),
-            (b * 255.0).round()
+             label.notice, label.live {{ color: rgb({r}, {g}, {b}); font-family: 'Geist', 'Inter', sans-serif; font-size: 12px; }}\n\
+             label.live {{ font-size: 13px; }}",
+            r = (r * 255.0).round(),
+            g = (g * 255.0).round(),
+            b = (b * 255.0).round()
         )
     }
 }
@@ -121,6 +131,9 @@ struct View {
     now_us: i64,
     last_sample_us: i64,
     notice_id: u64,
+    /// Live text while recording; empty shows the capsule as it looks without it.
+    text: String,
+    width: i32,
 }
 
 impl Default for View {
@@ -132,6 +145,8 @@ impl Default for View {
             now_us: 0,
             last_sample_us: 0,
             notice_id: 0,
+            text: String::new(),
+            width: WIDTH,
         }
     }
 }
@@ -139,7 +154,9 @@ impl Default for View {
 #[derive(Clone)]
 struct Widgets {
     window: gtk::ApplicationWindow,
+    area: gtk::DrawingArea,
     label: gtk::Label,
+    live: gtk::Label,
     css: gtk::CssProvider,
     view: Rc<RefCell<View>>,
 }
@@ -209,14 +226,31 @@ fn build(app: &gtk::Application, events: async_channel::Receiver<UiEvent>, level
     label.add_css_class("notice");
     label.set_ellipsize(gtk::pango::EllipsizeMode::End);
     label.set_max_width_chars(30);
+    let live = gtk::Label::builder()
+        .halign(gtk::Align::Fill)
+        .valign(gtk::Align::Center)
+        .margin_start(TEXT_LEFT)
+        .margin_end(TEXT_RIGHT)
+        .xalign(0.0)
+        .single_line_mode(true)
+        .visible(false)
+        .build();
+    live.add_css_class("live");
+    // The newest words matter most, so a long text loses its start.
+    live.set_ellipsize(gtk::pango::EllipsizeMode::Start);
+    // The waveform is drawn at the left in every locale, so the text keeps its side.
+    live.set_direction(gtk::TextDirection::Ltr);
     let overlay = gtk::Overlay::new();
     overlay.set_child(Some(&area));
     overlay.add_overlay(&label);
+    overlay.add_overlay(&live);
     window.set_child(Some(&overlay));
 
     let widgets = Widgets {
         window,
+        area,
         label,
+        live,
         css,
         view,
     };
@@ -266,6 +300,10 @@ fn apply(widgets: &Widgets, event: UiEvent) {
             widgets.view.borrow_mut().theme = theme;
         }
     }
+    if let UiEvent::Live(text) = event {
+        show_text(widgets, text);
+        return;
+    }
     // Release the borrow before touching widgets, which may draw synchronously.
     let notice = {
         let mut view = widgets.view.borrow_mut();
@@ -273,29 +311,91 @@ fn apply(widgets: &Widgets, event: UiEvent) {
             UiEvent::Listening { raw } => {
                 view.mode = Mode::Listening { raw: *raw };
                 view.levels.iter_mut().for_each(|level| *level = 0.0);
+                view.text.clear();
             }
+            // The text heard so far stays while the rest is processed.
             UiEvent::Thinking { raw } => view.mode = Mode::Thinking { raw: *raw },
             UiEvent::Hidden => view.mode = Mode::Hidden,
             UiEvent::Notice(_) => {
                 view.mode = Mode::Notice;
                 view.notice_id += 1;
+                view.text.clear();
             }
+            UiEvent::Live(_) => {}
         }
         view.notice_id
     };
     match event {
-        UiEvent::Hidden => widgets.window.set_visible(false),
+        UiEvent::Hidden => {
+            widgets.window.set_visible(false);
+            // A hidden capsule holds no text.
+            clear_text(widgets);
+        }
         UiEvent::Notice(text) => {
+            clear_text(widgets);
             widgets.label.set_text(&text);
             widgets.label.set_visible(true);
             widgets.window.set_visible(true);
             hide_notice_later(widgets.clone(), notice);
         }
-        UiEvent::Listening { .. } | UiEvent::Thinking { .. } => {
+        UiEvent::Listening { .. } => {
+            clear_text(widgets);
             widgets.label.set_visible(false);
             widgets.window.set_visible(true);
         }
+        UiEvent::Thinking { .. } => {
+            widgets.label.set_visible(false);
+            widgets.window.set_visible(true);
+        }
+        UiEvent::Live(_) => {}
     }
+}
+
+/// Shows live text while listening, widening the capsule to fit it.
+fn show_text(widgets: &Widgets, text: String) {
+    if !matches!(widgets.view.borrow().mode, Mode::Listening { .. }) {
+        return;
+    }
+    // The text went away, as when a preview turned out to be a noise.
+    if text.is_empty() {
+        if !widgets.view.borrow().text.is_empty() {
+            clear_text(widgets);
+        }
+        return;
+    }
+    let width = {
+        let mut view = widgets.view.borrow_mut();
+        let (text_width, _) = widgets.live.create_pango_layout(Some(&text)).pixel_size();
+        // Never narrower within a recording, so a revised tail does not make it jump.
+        view.width = view.width.max(capsule_width(text_width));
+        view.text = text;
+        view.width
+    };
+    widgets.live.set_text(&widgets.view.borrow().text);
+    widgets.live.set_visible(true);
+    resize(widgets, width);
+}
+
+fn clear_text(widgets: &Widgets) {
+    widgets.view.borrow_mut().text.clear();
+    widgets.view.borrow_mut().width = WIDTH;
+    widgets.live.set_visible(false);
+    widgets.live.set_text("");
+    resize(widgets, WIDTH);
+}
+
+fn resize(widgets: &Widgets, width: i32) {
+    if widgets.area.content_width() != width {
+        widgets.area.set_content_width(width);
+        widgets.window.set_default_size(width, HEIGHT);
+    }
+}
+
+/// The capsule width for text this wide, rounded up to a step.
+fn capsule_width(text_width: i32) -> i32 {
+    let wanted = TEXT_LEFT + text_width.max(0) + TEXT_RIGHT;
+    let stepped = (wanted + WIDTH_STEP - 1) / WIDTH_STEP * WIDTH_STEP;
+    stepped.clamp(WIDTH, MAX_WIDTH)
 }
 
 fn hide_notice_later(widgets: Widgets, notice: u64) {
@@ -322,11 +422,31 @@ fn draw(cr: &cairo::Context, width: f64, height: f64, view: &View) {
     cr.set_line_width(1.0);
     let _ = cr.stroke();
     let color = |raw: bool| if raw { theme.text } else { theme.accent };
+    let (count, left) = if view.text.is_empty() {
+        (BARS, (width - bars_width(BARS)) / 2.0)
+    } else {
+        (COMPACT_BARS, COMPACT_LEFT)
+    };
     match view.mode {
-        Mode::Listening { raw } => bars(cr, width, height, view.levels.iter().copied(), color(raw)),
-        Mode::Thinking { raw } => bars(cr, width, height, thinking_wave(view.now_us), color(raw)),
+        Mode::Listening { raw } => {
+            let newest = view.levels.iter().skip(BARS - count).copied();
+            bars(cr, left, height, newest, color(raw));
+        }
+        Mode::Thinking { raw } => {
+            bars(
+                cr,
+                left,
+                height,
+                thinking_wave(view.now_us, count),
+                color(raw),
+            );
+        }
         Mode::Hidden | Mode::Notice => {}
     }
+}
+
+fn bars_width(count: usize) -> f64 {
+    count as f64 * (BAR_WIDTH + BAR_GAP) - BAR_GAP
 }
 
 fn capsule(cr: &cairo::Context, x: f64, y: f64, width: f64, height: f64) {
@@ -352,7 +472,7 @@ fn capsule(cr: &cairo::Context, x: f64, y: f64, width: f64, height: f64) {
 /// Accent bars mean the text will go through AI cleanup; text-colored bars mean raw text.
 fn bars(
     cr: &cairo::Context,
-    width: f64,
+    left: f64,
     height: f64,
     levels: impl Iterator<Item = f32>,
     (r, g, b): Rgb,
@@ -360,8 +480,7 @@ fn bars(
     cr.set_source_rgb(r, g, b);
     cr.set_line_width(BAR_WIDTH);
     cr.set_line_cap(cairo::LineCap::Round);
-    let total = BARS as f64 * (BAR_WIDTH + BAR_GAP) - BAR_GAP;
-    let left = (width - total) / 2.0 + BAR_WIDTH / 2.0;
+    let left = left + BAR_WIDTH / 2.0;
     let span = height - 18.0;
     for (index, level) in levels.enumerate() {
         let x = left + index as f64 * (BAR_WIDTH + BAR_GAP);
@@ -373,10 +492,10 @@ fn bars(
 }
 
 /// A pulse that sweeps across the bars while Whisper and the cleanup run.
-fn thinking_wave(now_us: i64) -> impl Iterator<Item = f32> {
+fn thinking_wave(now_us: i64, count: usize) -> impl Iterator<Item = f32> {
     let seconds = now_us as f64 / 1_000_000.0;
-    let center = (BARS as f64 - 1.0) * (0.5 - 0.5 * (seconds * 2.4).cos());
-    (0..BARS).map(move |index| {
+    let center = (count as f64 - 1.0) * (0.5 - 0.5 * (seconds * 2.4).cos());
+    (0..count).map(move |index| {
         let distance = index as f64 - center;
         (0.12 + 0.55 * (-(distance * distance) / 8.0).exp()) as f32
     })
@@ -408,9 +527,21 @@ mod tests {
     }
 
     #[test]
+    fn capsule_grows_in_steps_up_to_the_maximum() {
+        assert_eq!(capsule_width(0), WIDTH);
+        assert_eq!(capsule_width(60), WIDTH);
+        assert_eq!(capsule_width(200) % WIDTH_STEP, 0);
+        assert!(capsule_width(200) >= TEXT_LEFT + 200 + TEXT_RIGHT);
+        assert_eq!(capsule_width(200), capsule_width(205));
+        assert_eq!(capsule_width(5_000), MAX_WIDTH);
+        // The compact waveform ends before the text starts.
+        assert!(COMPACT_LEFT + bars_width(COMPACT_BARS) < f64::from(TEXT_LEFT));
+    }
+
+    #[test]
     fn thinking_wave_stays_in_range() {
         for now in [0, 400_000, 1_300_000, 9_999_999] {
-            let wave: Vec<f32> = thinking_wave(now).collect();
+            let wave: Vec<f32> = thinking_wave(now, BARS).collect();
             assert_eq!(wave.len(), BARS);
             assert!(wave.iter().all(|level| (0.1..=0.7).contains(level)));
         }

@@ -17,6 +17,7 @@ then reset this file.
 - On Omarchy, the capsule follows the theme colors, and a bar widget shows the state, history, and dictionary.
 - Cleanup effort is configurable and defaults to `low`. The HTTPS connection opens while you speak.
 - Cleanup rewrites a dictated question instead of answering it. If the model answers anyway, the raw text is pasted.
+- Whisper now transcribes while you speak. The capsule shows the text heard so far, and the stop tap waits only for the last part, not for the whole recording.
 - An Android app in `mobile/` shows a dictation bubble over text fields and transcribes on the phone. It has no AI cleanup and no published release yet.
 - The Android bubble rests against the left or right edge. Dropped in the middle, it slides to the nearest side, and it keeps its side and height when the phone rotates or a foldable opens.
 

@@ -23,6 +23,7 @@ PickScribe sends no telemetry or crash reports. Logs contain errors and timings 
 - Right Alt is read from `/dev/input`, which needs membership in the `input` group. That group can read every keystroke, so PickScribe tracks held keys to detect Right Alt taps. It stores no keystrokes.
 - The pasted text stays on the Wayland clipboard until something else replaces it. Clipboard managers, such as Omarchy's clipboard history, keep their own copy.
 - The control socket lives in `$XDG_RUNTIME_DIR`, which only your user can open. Its status stream holds state and timings, never text.
+- The capsule shows the text heard so far while you dictate, in both modes. That text stays in the daemon and on your screen, so a screen share or a screen recording shows it.
 - `pickscribe mcp` lets AI agents you register read and edit the dictionary. It cannot read history or record audio.
 - Keep `~/.config/pickscribe/env` at mode `600`. Use a dedicated Anthropic key with a spend limit.
 
