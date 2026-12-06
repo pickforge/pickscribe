@@ -320,7 +320,8 @@ class Pipeline {
     final dictation = _dictation;
     if (dictation == null || dictation.session != partial.session) return;
     dictation.firstPartialMs ??= dictation.clock.elapsedMilliseconds;
-    final text = partial.text;
+    // The caption shows the spellings that the field will get.
+    final text = dictionary.dictionary.apply(partial.text);
     pipelineChannel.invokeMethod('partial', {
       'session': partial.session,
       'text': text.substring(max(0, text.length - 200)),

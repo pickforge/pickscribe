@@ -254,11 +254,11 @@ void main() {
       stream(10, tone(1));
       await pumpEventQueue();
       expect(live.calls.first, 'start 10 auto');
-      live.say(10, 'Olá');
+      live.say(10, 'Olá Bitforge');
       live.say(10, 'x' * 250);
       await pumpEventQueue();
       expect(partials, [
-        {'session': 10, 'text': 'Olá'},
+        {'session': 10, 'text': 'Olá Pickforge'},
         {'session': 10, 'text': 'x' * 200},
       ]);
       final result = await pipeline.finish(10, tone(0.1), app: 'chat');
