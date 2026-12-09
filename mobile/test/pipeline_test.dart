@@ -869,6 +869,15 @@ void main() {
     // Short repeats and words that only come back later stay.
     expect(dropRepeats('não, não, não. Sim'), 'não, não, não. Sim');
     expect(dropRepeats('a casa é a casa  dele'), 'a casa é a casa  dele');
+    expect(dropRepeats('não, não, não, não, não, não.'), 'não, não, não, não, não, não.');
+    expect(
+      dropRepeats('me ajuda, me ajuda, me ajuda, me ajuda'),
+      'me ajuda, me ajuda, me ajuda, me ajuda',
+    );
+    expect(
+      dropRepeats('A temperatura é -5. A temperatura é 5.'),
+      'A temperatura é -5. A temperatura é 5.',
+    );
   });
 }
 

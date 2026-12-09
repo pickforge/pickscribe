@@ -69,7 +69,8 @@ String dropRepeats(String text) {
     found = false;
     for (var length = words.length ~/ 2; length >= 3 && !found; length--) {
       for (var start = 0; start + 2 * length <= keys.length; start++) {
-        if (_sameRun(keys, start, start + length, length)) {
+        // A block that is itself a short repeat, such as "não, não, não", is real speech.
+        if (_period(keys, start, length) >= 3 && _sameRun(keys, start, start + length, length)) {
           words.removeRange(start + length, start + 2 * length);
           keys.removeRange(start + length, start + 2 * length);
           changed = found = true;
@@ -81,9 +82,18 @@ String dropRepeats(String text) {
   return changed ? words.join(' ') : text;
 }
 
-final _wordEdges = RegExp(r'^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$', unicode: true);
+// Punctuation and quotes around a word. A sign before a number stays.
+final _wordEdges = RegExp(r"""^[.,;:!?…"'“”‘’«»()\[\]]+|[.,;:!?…"'“”‘’«»()\[\]]+$""");
 
 String _wordKey(String word) => word.toLowerCase().replaceAll(_wordEdges, '');
+
+// The length of the shortest unit that the words from [start] repeat.
+int _period(List<String> keys, int start, int length) {
+  for (var period = 1; period < length; period++) {
+    if (_sameRun(keys, start, start + period, length - period)) return period;
+  }
+  return length;
+}
 
 bool _sameRun(List<String> keys, int a, int b, int length) {
   for (var i = 0; i < length; i++) {
