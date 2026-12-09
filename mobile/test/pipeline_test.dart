@@ -880,6 +880,7 @@ void main() {
     );
     expect(dropRepeats('A dose é .5. A dose é 5.'), 'A dose é .5. A dose é 5.');
     expect(dropRepeats('Vai ou vai. Vai ou vai.'), 'Vai ou vai.');
+    expect(dropRepeats('...Vai testar agora. Vai testar agora.'), '...Vai testar agora.');
   });
 }
 

@@ -83,7 +83,7 @@ String dropRepeats(String text) {
 }
 
 // Punctuation and quotes around a word. A sign or a decimal point before a number stays.
-final _wordEdges = RegExp(r"""^[;:!?…"'“”‘’«»()\[\]]+|[.,;:!?…"'“”‘’«»()\[\]]+$""");
+final _wordEdges = RegExp(r"""^(?:[;:!?…"'“”‘’«»()\[\]]|[.,](?!\d))+|[.,;:!?…"'“”‘’«»()\[\]]+$""");
 
 String _wordKey(String word) => word.toLowerCase().replaceAll(_wordEdges, '');
 
