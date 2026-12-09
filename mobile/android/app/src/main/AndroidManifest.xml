@@ -1,6 +1,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Installs updates from GitHub releases. A store build must drop this permission and
+         the InstallReceiver below. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <application
         android:label="PickScribe"
         android:name=".PickScribeApplication"
@@ -44,6 +47,8 @@
                 android:name="android.accessibilityservice"
                 android:resource="@xml/dictation_service" />
         </service>
+        <!-- Gets the result of an update install. Only the system installer reaches it. -->
+        <receiver android:name=".InstallReceiver" android:exported="false" />
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
         <meta-data
