@@ -10,17 +10,19 @@ import 'history.dart';
 import 'models.dart';
 import 'pipeline.dart';
 import 'settings.dart';
+import 'updates.dart';
 
 /// Everything the screens and the bubble pipeline share. The engine starts with the app
 /// process, often with no screen open, so this loads before any widget.
 class Services {
-  Services._(Directory dir)
+  Services._(Directory dir, Directory cache)
     : _appFile = File('${dir.path}/app.json'),
       system = SystemState(const SystemBridge()),
       settings = SettingsStore(dir),
       dictionary = DictionaryStore(dir),
       history = HistoryStore(dir),
-      models = ModelManager(dir) {
+      models = ModelManager(dir),
+      updater = updatesEnabled ? Updater(cache: cache) : null {
     pipeline = Pipeline(
       models: models,
       settings: settings,
@@ -37,12 +39,18 @@ class Services {
   final ModelManager models;
   late final Pipeline pipeline;
 
+  /// Null in a build without updates.
+  final Updater? updater;
+
   /// Whether the user finished or skipped the setup steps once.
   final onboarded = ValueNotifier(false);
 
   /// Loads everything from the app's private storage, or from [dir] in tests.
   static Future<Services> start({Directory? dir}) async {
-    final services = Services._(dir ?? await getApplicationSupportDirectory());
+    final services = Services._(
+      dir ?? await getApplicationSupportDirectory(),
+      dir ?? await getTemporaryDirectory(),
+    );
     await Future.wait([
       services.settings.load(),
       services.dictionary.load(),

@@ -24,7 +24,8 @@ then reset this file.
 
 ## Internal/release changes
 
-- The release workflow, installer, and legacy shell wrappers were removed. `scripts/install` builds from source and installs a systemd user service.
+- A new release workflow builds the Linux daemon and the Android APK on a `v*` tag, signs `update.json` with the Pickforge update key, and creates a draft release.
+- `scripts/install.sh` installs the latest release by default and builds from source with `--from-source`.
 
 ## Validation
 

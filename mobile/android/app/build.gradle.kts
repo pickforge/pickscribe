@@ -47,11 +47,24 @@ android {
         jniLibs { useLegacyPackaging = true }
     }
 
+    // The release workflow signs with the Pickforge release key. Local release builds use the
+    // debug key, so `flutter run --release` works.
+    val releaseKeystore = System.getenv("PICKSCRIBE_KEYSTORE")
+    signingConfigs {
+        if (releaseKeystore != null) {
+            create("release") {
+                storeFile = file(releaseKeystore)
+                storeType = "PKCS12"
+                storePassword = System.getenv("PICKSCRIBE_KEYSTORE_PASSWORD")
+                keyAlias = "pickscribe"
+                keyPassword = System.getenv("PICKSCRIBE_KEYSTORE_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName(if (releaseKeystore != null) "release" else "debug")
         }
     }
 }

@@ -1,0 +1,214 @@
+name: Release
+
+# A v* tag builds the Linux daemon and the Android app, signs the update manifest, and creates
+# a draft release. A person publishes the draft; clients only see published releases. A pull
+# request that changes this workflow runs the builds without the draft.
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths: ['.github/workflows/release.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TARGET: pickscribe-x86_64-unknown-linux-gnu
+  APK: pickscribe-android-arm64-v8a.apk
+  # SHA-256 of the Pickforge Android release certificate.
+  RELEASE_CERT: 02c5173292d1c492932c77c18525f6acd20a6f8ac46d5fe149904b8e9d857bb7
+
+jobs:
+  version:
+    name: Check the version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Match the tag with Cargo.toml and pubspec.yaml
+        id: check
+        run: |
+          cargo=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          pubspec=$(sed -n 's/^version: \(.*\)+\(.*\)/\1 \2/p' mobile/pubspec.yaml)
+          read -r name code <<<"$pubspec"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then version=${GITHUB_REF_NAME#v}; else version=$cargo; fi
+          IFS=. read -r major minor patch <<<"$version"
+          [ "$cargo" = "$version" ] || { echo "Cargo.toml has $cargo, tag is $version"; exit 1; }
+          [ "$name" = "$version" ] || { echo "pubspec.yaml has $name, tag is $version"; exit 1; }
+          [ "$code" = "$((major * 10000 + minor * 100 + patch))" ] || { echo "version code $code does not follow MAJOR*10000+MINOR*100+PATCH"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  linux:
+    name: Linux daemon
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # Arch matches the target desktop. The binary links the system glibc, GTK4, gtk4-layer-shell,
+    # and the Vulkan loader of this image, which sets the oldest system it runs on.
+    container: archlinux:base-devel@sha256:061679925e5d5028f2df9395d441ce6c4b9accf0157ff3486c06b6962e014ef1
+    steps:
+      - name: Install build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed rust cmake clang shaderc vulkan-headers vulkan-icd-loader \
+            gtk4 gtk4-layer-shell pipewire alsa-lib
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Build
+        env:
+          PICKSCRIBE_RELEASE: '1'
+          # Without this, whisper.cpp builds for the runner's CPU and may crash on older ones.
+          # OFF builds for AVX2, FMA, and F16C instead.
+          GGML_NATIVE: 'OFF'
+        run: PICKSCRIBE_COMMIT=${GITHUB_SHA::7} cargo build --release --locked
+
+      - name: Package
+        run: |
+          mkdir -p "dist/$TARGET/omarchy"
+          install -m 755 target/release/pickscribe "dist/$TARGET/"
+          install -m 644 packaging/pickscribe.service "dist/$TARGET/"
+          install -m 644 omarchy/manifest.json omarchy/Panel.qml "dist/$TARGET/omarchy/"
+          tar -C dist --owner=0 --group=0 --numeric-owner -cJf "$TARGET.tar.xz" "$TARGET"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux
+          path: ${{ env.TARGET }}.tar.xz
+          if-no-files-found: error
+
+  android:
+    name: Android app
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/powershell /usr/share/swift
+          df -h /
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      # Qualcomm's Hexagon SDK builds Whisper for the NPU of Snapdragon phones. It is used only
+      # at build time and is not part of the release.
+      - name: Hexagon SDK
+        run: |
+          image=ghcr.io/snapdragon-toolchain/arm64-android@sha256:e39e5e9c0957550a92c0de756b7556d81196c7c7f7328ed80de252bfb4878adf
+          mkdir -p "$RUNNER_TEMP/hexagon"
+          docker run --rm --entrypoint tar "$image" -C /opt/hexagon -cf - 6.7.0.0 | tar -C "$RUNNER_TEMP/hexagon" -xf -
+          docker rmi "$image"
+          echo "HEXAGON_SDK_ROOT=$RUNNER_TEMP/hexagon/6.7.0.0" >> "$GITHUB_ENV"
+          df -h /
+
+      - name: Flutter
+        run: |
+          flutter=$(sed -n 's/.*"flutter": "\(.*\)".*/\1/p' mobile/.fvmrc)
+          git clone --depth 1 --branch "$flutter" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+
+      - name: Android SDK packages
+        run: |
+          ndk=$(sed -n 's/.*val ndkVersion: String = "\(.*\)"/\1/p' \
+            "$RUNNER_TEMP/flutter/packages/flutter_tools/gradle/src/main/kotlin/FlutterExtension.kt")
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ndk" "cmake;4.1.2"
+
+      - name: Build and sign
+        working-directory: mobile
+        env:
+          # Only a tag gets the release key. Pull requests build with the debug key.
+          ANDROID_KEYSTORE_BASE64: ${{ github.ref_type == 'tag' && secrets.ANDROID_KEYSTORE_BASE64 || '' }}
+          PICKSCRIBE_KEYSTORE_PASSWORD: ${{ github.ref_type == 'tag' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
+        run: |
+          export JAVA_HOME=$JAVA_HOME_17_X64
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            [ -n "$ANDROID_KEYSTORE_BASE64" ] || { echo "ANDROID_KEYSTORE_BASE64 is not set"; exit 1; }
+            export PICKSCRIBE_KEYSTORE="$RUNNER_TEMP/pickscribe-android.p12"
+            (umask 077; base64 -d <<<"$ANDROID_KEYSTORE_BASE64" > "$PICKSCRIBE_KEYSTORE")
+          fi
+          flutter --disable-analytics
+          flutter pub get
+          flutter build apk --release --target-platform android-arm64
+          rm -f "$PICKSCRIBE_KEYSTORE"
+          cp build/app/outputs/flutter-apk/app-release.apk "$GITHUB_WORKSPACE/$APK"
+
+      - name: Check the signature and the NPU library
+        run: |
+          apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            "$apksigner" verify --print-certs "$APK" | grep -q "certificate SHA-256 digest: $RELEASE_CERT" \
+              || { echo "the APK is not signed with the release key"; exit 1; }
+          fi
+          unzip -l "$APK" | grep -q 'lib/arm64-v8a/libggml-htp-v75.so' || { echo "the APK has no NPU library"; exit 1; }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android
+          path: ${{ env.APK }}
+          if-no-files-found: error
+
+  draft:
+    name: Draft release
+    needs: [version, linux, android]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums and the signed update manifest
+        working-directory: dist
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          PICKSCRIBE_UPDATE_KEY: ${{ secrets.PICKSCRIBE_UPDATE_KEY }}
+        run: |
+          [ -n "$PICKSCRIBE_UPDATE_KEY" ] || { echo "PICKSCRIBE_UPDATE_KEY is not set"; exit 1; }
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends minisign >/dev/null
+          for file in "$TARGET.tar.xz" "$APK"; do
+            sha256sum "$file" > "$file.sha256"
+          done
+          sha256sum "$TARGET.tar.xz" "$APK" > sha256.sum
+          python3 - <<'PY'
+          import hashlib, json, os
+          assets = {}
+          for name in (os.environ["TARGET"] + ".tar.xz", os.environ["APK"]):
+              data = open(name, "rb").read()
+              assets[name] = {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+          with open("update.json", "w") as out:
+              json.dump({"version": os.environ["VERSION"], "assets": assets}, out, indent=2)
+              out.write("\n")
+          PY
+          key="$RUNNER_TEMP/update.key"
+          (umask 077; printf '%s\n' "$PICKSCRIBE_UPDATE_KEY" > "$key")
+          minisign -S -s "$key" -m update.json -t "pickscribe $VERSION"
+          rm -f "$key"
+          minisign -V -P RWSRmtBvYkZmFJvRqSVURXOJbeH8FGSyIULZ3mftkTt7AkFRVWVjMwDA -m update.json
+          ls -l
+
+      - name: Create or update the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          tag=$GITHUB_REF_NAME
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --draft --verify-tag --title "PickScribe v$VERSION" \
+              --notes-file docs/releases/UNRELEASED.md
+          fi
+          [ "$(gh release view "$tag" --json isDraft -q .isDraft)" = true ] \
+            || { echo "$tag is already published; not changing its assets"; exit 1; }
+          gh release upload "$tag" --clobber dist/*

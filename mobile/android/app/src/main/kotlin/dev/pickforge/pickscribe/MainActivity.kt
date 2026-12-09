@@ -36,6 +36,17 @@ class MainActivity : FlutterActivity() {
         }
         MethodChannel(messenger, "pickscribe/system").setMethodCallHandler(::system)
         MethodChannel(messenger, "pickscribe/bubble").setMethodCallHandler(::bubble)
+        Updates.attach(this, MethodChannel(messenger, "pickscribe/updates"))
+    }
+
+    override fun onResume() {
+        super.onResume()
+        Updates.resumed(this)
+    }
+
+    override fun onPause() {
+        Updates.paused()
+        super.onPause()
     }
 
     private fun system(call: MethodCall, result: MethodChannel.Result) {

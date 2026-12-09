@@ -79,6 +79,11 @@ toggle)
   esac
   ;;
 cancel) update '.state = "idle"' ;;
+update)
+  [[ $(jq -r '.update.version // empty' "$state") ]] || { echo "PickScribe is up to date."; exit 0; }
+  sleep 2
+  update '.update.installed = true'
+  ;;
 history)
   case ${2:-} in
   --json) cat "$history" ;;
