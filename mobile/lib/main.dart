@@ -33,6 +33,11 @@ class _PickScribeAppState extends State<PickScribeApp> with WidgetsBindingObserv
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     widget.services.system.refresh();
+    // The engine often starts for the bubble with no screen, so look for updates only when
+    // the screen shows.
+    if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+      widget.services.updater?.resumed();
+    }
   }
 
   @override
@@ -45,7 +50,9 @@ class _PickScribeAppState extends State<PickScribeApp> with WidgetsBindingObserv
   // again whenever the screen comes back.
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) widget.services.system.refresh();
+    if (state != AppLifecycleState.resumed) return;
+    widget.services.system.refresh();
+    widget.services.updater?.resumed();
   }
 
   @override

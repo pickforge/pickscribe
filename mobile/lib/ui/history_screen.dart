@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../history.dart';
 import '../models.dart';
 import '../services.dart';
+import '../updates.dart';
 import 'format.dart';
 import 'onboarding_screen.dart';
 import 'theme.dart';
@@ -40,6 +41,8 @@ class _HistoryScreenState extends State<HistoryScreen> {
           slivers: [
             SliverToBoxAdapter(child: _header(services)),
             const SliverToBoxAdapter(child: _StatusBanner()),
+            if (services.updater case final updater?)
+              SliverToBoxAdapter(child: _UpdateBanner(updater)),
             if (items.isEmpty)
               SliverFillRemaining(
                 hasScrollBody: false,
@@ -380,6 +383,82 @@ class _StatusBanner extends StatelessWidget {
   }
 }
 
+class _UpdateBanner extends StatelessWidget {
+  const _UpdateBanner(this.updater);
+
+  final Updater updater;
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: updater,
+      builder: (context, _) {
+        final release = updater.release;
+        if (release == null) return const SizedBox.shrink();
+        final version = release.version;
+        return switch (updater.stage) {
+          UpdateStage.none => const SizedBox.shrink(),
+          UpdateStage.available => _Banner(
+            icon: Icons.system_update_rounded,
+            title: 'Update to $version',
+            subtitle: '${(release.size / 1e6).round()} MB download',
+            action: 'Update',
+            onPressed: () => _update(context),
+          ),
+          UpdateStage.downloading => _Banner(
+            icon: Icons.downloading_rounded,
+            title: 'Downloading $version',
+            subtitle: '${(updater.progress * 100).round()}%',
+            progress: updater.progress,
+            action: 'Cancel',
+            onPressed: updater.cancel,
+          ),
+          UpdateStage.installing => _Banner(
+            icon: Icons.system_update_rounded,
+            title: 'Installing $version',
+            subtitle: 'Confirm in the Android installer',
+            action: 'Open',
+            onPressed: updater.update,
+          ),
+          UpdateStage.failed => _Banner(
+            icon: Icons.error_outline_rounded,
+            title: 'Update failed',
+            subtitle: updater.error ?? 'The update failed.',
+            action: 'Retry',
+            onPressed: () => _update(context),
+          ),
+        };
+      },
+    );
+  }
+
+  Future<void> _update(BuildContext context) async {
+    if (await updater.canInstall()) return updater.update();
+    if (!context.mounted) return;
+    final allow = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Allow updates'),
+        content: const Text(
+          'Android asks once before PickScribe can install its updates. Turn on '
+          '"Allow from this source", then come back.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Not now'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('Open settings'),
+          ),
+        ],
+      ),
+    );
+    if (allow == true) await updater.allowInstalls();
+  }
+}
+
 class _Banner extends StatelessWidget {
   const _Banner({
     required this.icon,
@@ -387,6 +466,7 @@ class _Banner extends StatelessWidget {
     required this.subtitle,
     required this.action,
     required this.onPressed,
+    this.progress,
   });
 
   final IconData icon;
@@ -394,6 +474,9 @@ class _Banner extends StatelessWidget {
   final String subtitle;
   final String action;
   final VoidCallback onPressed;
+
+  /// From 0 to 1, shown as a bar under the subtitle.
+  final double? progress;
 
   @override
   Widget build(BuildContext context) {
@@ -414,6 +497,10 @@ class _Banner extends StatelessWidget {
                     Text(title, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
                     const SizedBox(height: 2),
                     Text(subtitle, style: const TextStyle(fontSize: 13, color: Palette.muted)),
+                    if (progress != null) ...[
+                      const SizedBox(height: 8),
+                      LinearProgressIndicator(value: progress),
+                    ],
                   ],
                 ),
               ),
