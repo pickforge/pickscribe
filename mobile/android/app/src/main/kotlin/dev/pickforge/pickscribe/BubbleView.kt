@@ -1,6 +1,5 @@
 package dev.pickforge.pickscribe
 
-import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
@@ -10,11 +9,13 @@ import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.SweepGradient
+import android.os.Build
+import android.os.SystemClock
 import android.view.View
-import android.view.animation.LinearInterpolator
 import kotlin.math.PI
 import kotlin.math.log10
 import kotlin.math.max
+import kotlin.math.pow
 import kotlin.math.sin
 
 /**
@@ -55,18 +56,32 @@ class BubbleView(context: Context) : View(context) {
     }
     private val box = RectF()
 
-    private val ticker = ValueAnimator.ofFloat(0f, 1f).apply {
-        duration = 1_000
-        repeatCount = ValueAnimator.INFINITE
-        interpolator = LinearInterpolator()
-        addUpdateListener {
-            phase = it.animatedValue as Float
+    init {
+        // Lets the display drop from 120 Hz while only the bubble moves.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            requestedFrameRate = 1000f / FRAME_MS
+        }
+    }
+
+    // Draws about 30 frames a second. At the display's 120 Hz, the bubble kept the main and
+    // render threads busy for the whole dictation, and 30 still looks smooth at this size.
+    private var start = 0L
+    private var last = 0L
+    private val tick = object : Runnable {
+        override fun run() {
+            if (mode == Mode.IDLE) return
+            val now = SystemClock.uptimeMillis()
+            phase = ((now - start) % PERIOD_MS) / PERIOD_MS.toFloat()
             if (mode == Mode.LISTENING) {
                 val target = loudness(levelSource())
                 // Rises fast and falls slowly, so the bars follow syllables without flicker.
-                loud += (target - loud) * if (target > loud) 0.5f else 0.15f
+                val rate = if (target > loud) 0.5f else 0.15f
+                val frames = (now - last).coerceIn(1, PERIOD_MS) / BASE_FRAME_MS
+                loud += (target - loud) * (1f - (1f - rate).pow(frames))
             }
+            last = now
             invalidate()
+            postOnAnimationDelayed(this, FRAME_MS)
         }
     }
 
@@ -83,13 +98,22 @@ class BubbleView(context: Context) : View(context) {
     fun thinking() = setMode(Mode.THINKING)
 
     private fun setMode(next: Mode) {
+        val wasIdle = mode == Mode.IDLE
         mode = next
-        if (next == Mode.IDLE) ticker.cancel() else if (!ticker.isStarted) ticker.start()
-        invalidate()
+        removeCallbacks(tick)
+        if (next != Mode.IDLE) {
+            if (wasIdle) {
+                start = SystemClock.uptimeMillis()
+                last = start
+            }
+            tick.run()
+        } else {
+            invalidate()
+        }
     }
 
     override fun onDetachedFromWindow() {
-        ticker.cancel()
+        removeCallbacks(tick)
         super.onDetachedFromWindow()
     }
 
@@ -227,6 +251,13 @@ class BubbleView(context: Context) : View(context) {
         private val SHAPE = floatArrayOf(0.45f, 0.75f, 1f, 0.75f, 0.45f)
         private val SWAY = intArrayOf(3, 2, 4, 2, 3)
         private const val ARC_TURN = 0.7f
+
+        // The bars and the arc repeat once a second.
+        private const val PERIOD_MS = 1_000L
+        private const val FRAME_MS = 30L
+
+        // The rise and fall rates were set for one frame at 120 Hz.
+        private const val BASE_FRAME_MS = 1000f / 120f
 
         // The shadow's radius, so that it fades out before the bottom edge of the view.
         private const val SHADOW = 1.15f

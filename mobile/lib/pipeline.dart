@@ -33,9 +33,15 @@ class Pipeline {
     ModelLoader? loadModel,
     LiveLoader? loadLive,
     int Function()? countBigCores,
+    this.restAfter = const Duration(minutes: 5),
   }) : _loadModel = loadModel ?? Whisper.load,
        _loadLive = loadLive ?? LiveEngine.load,
        _countBigCores = countBigCores ?? bigCores;
+
+  /// How long the models stay loaded after the last dictation or bubble. A loaded Whisper
+  /// model holds about 1 GB, and on the NPU it keeps a session open there. Loading again
+  /// takes a few seconds, while the user speaks.
+  final Duration restAfter;
 
   final ModelManager models;
   final SettingsStore settings;
@@ -51,6 +57,9 @@ class Pipeline {
   Future<void> _queue = Future.value();
   int _jobs = 0;
   int _cancelledThrough = 0;
+
+  // The job that Whisper runs now, or ran last.
+  int _running = 0;
   int _cancels = 0;
 
   // A result that the bubble has not taken yet. History gets it when the bubble has.
@@ -65,6 +74,7 @@ class Pipeline {
   int _suspended = 0;
   Future<void> _suspensions = Future.value();
   bool _warmWaits = false;
+  Timer? _rest;
   Completer<void>? _idle;
   int _begins = 0;
 
@@ -163,11 +173,21 @@ class Pipeline {
     final model = _suspended > 0 ? null : _currentModel();
     if (model is! StreamingModel || models.dirOf(model).path != _livePath) _freeLive();
     _freeWhisper(keep: model is WhisperModel ? models.fileOf(model).path : null);
+    // The rest counts from the end of the last dictation, so showing the bubble keeps no
+    // model loaded.
+    _rest ??= Timer(restAfter, () {
+      _rest = null;
+      if (_busy) return;
+      _freeLive();
+      _freeWhisper();
+    });
   }
 
   /// Starts recording [session] and loads the model while the user speaks. [thermal] is
   /// Android's thermal status, which lowers the Whisper thread count on a hot phone.
   void begin(int session, {int thermal = 0}) {
+    _rest?.cancel();
+    _rest = null;
     _staged = null;
     _begins++;
     final model = _currentModel();
@@ -202,7 +222,11 @@ class Pipeline {
     recording.thermal = thermal ?? recording.thermal;
     recording.add(pcm);
     final cut = recording.levels.cut(recording.partStart);
-    if (cut != null) _addPart(recording, cut);
+    if (cut != null) {
+      _addPart(recording, cut);
+    } else {
+      _followTail(recording);
+    }
   }
 
   /// Adds the last audio of [session], waits for every part, and applies the dictionary.
@@ -237,8 +261,16 @@ class Pipeline {
     if (recording == null || recording.session != session) throw _cancelled();
     _recording = null;
     recording.thermal = thermal ?? recording.thermal;
-    recording.add(pcm);
+    recording.add(pcm, last: true);
     final clock = Stopwatch()..start();
+    // Parts may wait behind a slow one, so the audio left is still cut into parts.
+    for (
+      var cut = recording.levels.cut(recording.partStart);
+      cut != null;
+      cut = recording.levels.cut(recording.partStart)
+    ) {
+      _addPart(recording, cut);
+    }
     _addPart(recording, recording.length, last: true);
     final parts = await Future.wait(recording.parts);
     final transcript = parts.where((part) => part.isNotEmpty).join(' ');
@@ -246,6 +278,8 @@ class Pipeline {
     // Timings only: logs never hold dictated text.
     debugPrint(
       'PickScribe: ${settings.settings.model}, ${audioMs}ms audio in ${parts.length} parts, '
+      'first text ${recording.firstTextMs ?? '-'}ms after begin, '
+      '${recording.tailsUsed} of ${recording.tails} tails used, '
       '${clock.elapsedMilliseconds}ms after stop',
     );
     return _keep(transcript, audioMs, app, cancels);
@@ -306,23 +340,123 @@ class Pipeline {
     _tidy();
   }
 
-  /// Queues the part of [recording] from its last cut to [end]. Silent parts and scraps under
-  /// a quarter second are skipped, except a last part that would leave the recording with none.
+  /// Queues the part of [recording] from its last cut to [end]. A tail transcribed in the
+  /// same pause serves as the part. Silent parts and clicks are skipped, except a last part
+  /// that would leave the recording with none.
   void _addPart(_Recording recording, int end, {bool last = false}) {
     final start = recording.partStart;
     recording.partStart = end;
-    final speech = recording.levels.speech(start, end);
-    final (from, to) = speech ?? (start, end);
-    final keep = speech != null && to - from >= sampleRate ~/ 4;
-    if (!keep && !(last && recording.parts.isEmpty)) return;
-    final pcm = recording.copy(from, to);
-    final part = _enqueue((job) => _transcribe(job, recording, pcm));
+    final tail = recording.tail;
+    // A cut inside the tail, such as the forced cut of a long part, cannot use it.
+    if (tail != null &&
+        tail.start == start &&
+        tail.end <= end &&
+        recording.wordless(tail.end, end)) {
+      recording.tail = null;
+      recording.tailsUsed++;
+      _queuePart(recording, (job) => _reuse(job, recording, tail, start, end));
+      return;
+    }
+    _dropTail(recording);
+    final levels = recording.levels;
+    final (from, to) = levels.speech(start, end) ?? (start, start);
+    if (levels.spoken(from, to) < _minSpoken) {
+      if (!last || recording.parts.isNotEmpty || end <= start) return;
+      _queuePart(recording, (job) => _hear(job, recording, start, end));
+      return;
+    }
+    _queuePart(recording, (job) => _hear(job, recording, from, to));
+  }
+
+  void _queuePart(_Recording recording, Future<String> Function(int job) work) {
+    final part = _enqueue((job) async {
+      final text = await work(job);
+      _accept(recording, text);
+      return text;
+    });
     // finish reports a failed part; until then, nothing else should.
     part.ignore();
     recording.parts.add(part);
   }
 
-  Future<String> _transcribe(int job, _Recording recording, Float32List pcm) async {
+  /// The text of [tail] for the part from [start] to [end]. A tail that failed, for any
+  /// reason but a cancel, is heard again.
+  Future<String> _reuse(int job, _Recording recording, _Tail tail, int start, int end) async {
+    try {
+      return await tail.text;
+    } on Object {
+      if (job <= _cancelledThrough) rethrow;
+      final (from, to) = recording.levels.speech(start, end) ?? (start, end);
+      return _hear(job, recording, from, to);
+    }
+  }
+
+  /// Starts transcribing the audio after the last part while the user is quiet, in case the
+  /// stop tap comes next. Drops a tail that speech has followed, and stops it if it runs, so
+  /// the next part does not wait for it.
+  void _followTail(_Recording recording) {
+    final tail = recording.tail;
+    if (tail != null && !recording.wordless(tail.end, recording.length)) _dropTail(recording);
+    if (recording.path == null) return;
+    final start = recording.partStart;
+    final since = recording.tail?.end ?? start;
+    if (!recording.levels.settled(since)) return;
+    _dropTail(recording);
+    final end = recording.length;
+    final levels = recording.levels;
+    final (from, to) = levels.speech(start, end) ?? (start, start);
+    if (levels.spoken(from, to) < _minSpoken) return;
+    final next = recording.tail = _Tail(start, end);
+    recording.tails++;
+    next.text = _enqueue((job) async {
+      // A tail that speech followed before its turn is never transcribed.
+      if (next.dropped) return '';
+      next.job = job;
+      final text = await _hear(job, recording, from, to, dropped: () => next.dropped);
+      if (!next.dropped && recording.tail == next && text.isNotEmpty) {
+        _caption(recording.session, recording.heard.isEmpty ? text : '${recording.heard} $text');
+      }
+      return text;
+    });
+    next.text.ignore();
+  }
+
+  void _dropTail(_Recording recording) {
+    final tail = recording.tail;
+    if (tail == null) return;
+    recording.tail = null;
+    tail.dropped = true;
+    // Whisper takes one job at a time, so only the job that runs now can be stopped.
+    if (tail.job != null && tail.job == _running) _model?.abort();
+  }
+
+  /// Adds [text], the next part of [recording], to the text so far.
+  void _accept(_Recording recording, String text) {
+    if (text.isEmpty) return;
+    // The end of the text so far, so the next part continues the sentence.
+    recording.context = text.substring(max(0, text.length - 200));
+    // Parts end in order, so the caption grows by one part at each pause.
+    recording.heard = recording.heard.isEmpty ? text : '${recording.heard} $text';
+    recording.firstTextMs ??= recording.clock.elapsedMilliseconds;
+    _caption(recording.session, recording.heard);
+  }
+
+  /// Transcribes samples [from] to [to]. A job that is [dropped] before Whisper starts it
+  /// ends at once.
+  Future<String> _hear(
+    int job,
+    _Recording recording,
+    int from,
+    int to, {
+    bool Function()? dropped,
+  }) => _transcribe(job, recording, recording.copy(from, to), dropped: dropped);
+
+  Future<String> _transcribe(
+    int job,
+    _Recording recording,
+    Float32List pcm, {
+    bool Function()? dropped,
+  }) async {
     final config = settings.settings;
     final path = recording.path;
     if (path == null) {
@@ -330,7 +464,10 @@ class Pipeline {
     }
     final whisper = await _load(path);
     if (job <= _cancelledThrough) throw _cancelled();
+    _running = job;
     whisper.clearAbort();
+    // From here on, a drop stops Whisper through abort.
+    if (dropped?.call() ?? false) throw _cancelled();
     final Transcription transcription;
     try {
       transcription = await whisper.transcribe(
@@ -356,11 +493,7 @@ class Pipeline {
     }
     // A decode that was past its last abort check ends well after a cancel.
     if (job <= _cancelledThrough) throw _cancelled();
-    final text = transcription.text;
-    if (text.isEmpty) return text;
-    // The end of the text so far, so the next part continues the sentence.
-    recording.context = text.substring(max(0, text.length - 200));
-    return text;
+    return dropRepeats(transcription.text);
   }
 
   /// Runs [work] after every earlier job, unless a cancel comes first.
@@ -382,11 +515,12 @@ class Pipeline {
   /// Frees Whisper, unless the loaded model is [keep]. Completes when it has gone.
   Future<void> _freeWhisper({String? keep}) {
     // Not through _enqueue, so a cancel cannot skip it.
-    return _queue = _queue.then((_) {
+    return _queue = _queue.then((_) async {
       if (_loadedPath == keep) return;
-      _model?.dispose();
+      final model = _model;
       _model = null;
       _loadedPath = null;
+      await model?.dispose();
     });
   }
 
@@ -453,10 +587,15 @@ class Pipeline {
     final dictation = _dictation;
     if (dictation == null || dictation.session != partial.session) return;
     dictation.firstPartialMs ??= dictation.clock.elapsedMilliseconds;
+    _caption(partial.session, partial.text);
+  }
+
+  /// Shows the end of [heard] beside the bubble of [session].
+  void _caption(int session, String heard) {
     // The caption shows the spellings that the field will get.
-    final text = dictionary.dictionary.apply(partial.text);
+    final text = dictionary.dictionary.apply(heard);
     pipelineChannel.invokeMethod('partial', {
-      'session': partial.session,
+      'session': session,
       'text': text.substring(max(0, text.length - 200)),
     }).ignore();
   }
@@ -501,9 +640,10 @@ class Pipeline {
 
   Future<Transcriber> _load(String path) async {
     if (_loadedPath != path) {
-      _model?.dispose();
+      final old = _model;
       _model = null;
       _loadedPath = null;
+      await old?.dispose();
       _model = await _loadModel(path);
       _loadedPath = path;
     }
@@ -574,7 +714,21 @@ class _Recording {
 
   String context = '';
 
-  void add(Float32List pcm) {
+  /// The text of the parts transcribed so far, for the caption.
+  String heard = '';
+  final clock = Stopwatch()..start();
+  int? firstTextMs;
+
+  /// The audio after the last part, transcribed ahead of time.
+  _Tail? tail;
+  int tails = 0;
+  int tailsUsed = 0;
+
+  /// Whether samples [start] to [end] hold no word: quiet, or a click such as the stop tap.
+  bool wordless(int start, int end) => levels.spoken(start, end) < _minSpoken;
+
+  /// Adds [pcm]. The [last] audio of a recording is measured to its end.
+  void add(Float32List pcm, {bool last = false}) {
     if (length + pcm.length > _audio.length) {
       final grown = Float32List(max(_audio.length * 2, length + pcm.length));
       grown.setRange(0, length, _audio);
@@ -582,8 +736,31 @@ class _Recording {
     }
     _audio.setRange(length, length + pcm.length, pcm);
     length += pcm.length;
-    levels.add(_audio, length);
+    if (last) {
+      levels.addRest(_audio, length);
+    } else {
+      levels.add(_audio, length);
+    }
   }
 
   Float32List copy(int start, int end) => Float32List.sublistView(_audio, start, end).sublist(0);
 }
+
+/// Audio from [start] to [end], transcribed while the user is quiet. It is right only while
+/// no speech follows [end].
+class _Tail {
+  _Tail(this.start, this.end);
+
+  final int start;
+  final int end;
+  late Future<String> text;
+
+  /// The queue job that transcribes it, once it runs.
+  int? job;
+
+  /// Whether speech followed it, so its text is never used.
+  bool dropped = false;
+}
+
+// 120 ms of speech: less is a click or a breath.
+const _minSpoken = 4 * SpeechLevels.frame;

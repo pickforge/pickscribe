@@ -43,7 +43,7 @@ class FakeModel implements Transcriber {
   void clearAbort() => aborted = false;
 
   @override
-  void dispose() {}
+  Future<void> dispose() async {}
 }
 
 /// Records each call and answers finish with [text], or waits for [gate] first.
@@ -235,13 +235,46 @@ void main() {
     pipeline.begin(2);
     stream(2, Float32List.fromList([...tone(7), ...tone(1, loud: false)]));
     await pumpEventQueue();
-    // The first part went out at the pause, before the user stopped.
+    // The first part went out at the pause, before the user stopped, and its text shows.
     expect(model.calls, hasLength(1));
+    expect(partials, [
+      {'session': 2, 'text': 'Primeira parte.'},
+    ]);
     final result = await pipeline.finish(2, tone(3));
     expect(result['text'], 'Primeira parte. segunda parte.');
+    expect(partials.last, {'session': 2, 'text': 'Primeira parte. segunda parte.'});
     // The second part picks its own language and continues the first part's text.
     expect(model.calls[1].languages, ['pt', 'en']);
     expect(model.calls[1].prompt, contains('Primeira parte.'));
+  });
+
+  test('a tail transcribed during the pause before the stop tap is the text', () async {
+    model = FakeModel(['Pronto.']);
+    pipeline.begin(60);
+    stream(60, Float32List.fromList([...tone(3), ...tone(0.5, loud: false)]));
+    await pumpEventQueue();
+    // The tail went out in the pause, and its text shows.
+    expect(model.calls, hasLength(1));
+    expect(partials.last, {'session': 60, 'text': 'Pronto.'});
+    final result = await pipeline.finish(60, tone(0.2, loud: false));
+    expect(result['text'], 'Pronto.');
+    expect(model.calls, hasLength(1));
+  });
+
+  test('speech after a tail stops it, and the stop tap hears it all', () async {
+    model = FakeModel(['Meia frase.', 'Frase inteira.'])..gate = Completer();
+    pipeline.begin(61);
+    stream(61, Float32List.fromList([...tone(3), ...tone(0.5, loud: false)]));
+    await pumpEventQueue();
+    expect(model.calls, hasLength(1));
+    stream(61, tone(1));
+    // The running tail was stopped, so the next part does not wait for it.
+    expect(model.aborted, isTrue);
+    model.gate!.complete();
+    final result = await pipeline.finish(61, tone(0.2, loud: false));
+    expect(result['text'], 'Frase inteira.');
+    expect(model.calls, hasLength(2));
+    expect(model.calls[1].samples, greaterThan(model.calls[0].samples));
   });
 
   test('a silent end after speech is not transcribed', () async {
@@ -391,6 +424,36 @@ void main() {
     await models.delete(whisperModel);
     pipeline.warm();
     await pumpEventQueue();
+    expect(disposed, isTrue);
+  });
+
+  test('Whisper is freed once the rest time after a dictation has passed', () async {
+    var disposed = false;
+    model = _DisposeSpy(['Primeiro.', 'Segundo.'], () => disposed = true);
+    pipeline = Pipeline(
+      models: models,
+      settings: settings,
+      dictionary: dictionary,
+      history: history,
+      loadModel: (_) async {
+        loads++;
+        return model;
+      },
+      countBigCores: () => 8,
+      restAfter: const Duration(milliseconds: 50),
+    );
+    pipeline.begin(63);
+    stream(63, tone(1));
+    await pipeline.finish(63, tone(0.1));
+    // A dictation that begins before the rest time keeps the model.
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    pipeline.begin(64);
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+    expect(disposed, isFalse);
+    stream(64, tone(1));
+    expect((await pipeline.finish(64, tone(0.1)))['text'], 'Segundo.');
+    expect(loads, 1);
+    await Future<void>.delayed(const Duration(milliseconds: 80));
     expect(disposed, isTrue);
   });
 
@@ -798,6 +861,27 @@ void main() {
     expect(whisperThreads(6, bigCores: 0, thermal: 1), 6);
     expect(whisperThreads(0, bigCores: 0, thermal: 0), 1);
   });
+
+  test('a phrase Whisper repeats in a loop is kept once', () {
+    const phrase = 'E aí, a gente vai testar, grava aí 20 segundos.';
+    expect(dropRepeats('Último cenário. $phrase $phrase $phrase'), 'Último cenário. $phrase');
+    expect(dropRepeats('vai testar agora, Vai testar agora. Pronto'), 'vai testar agora, Pronto');
+    // Short repeats and words that only come back later stay.
+    expect(dropRepeats('não, não, não. Sim'), 'não, não, não. Sim');
+    expect(dropRepeats('a casa é a casa  dele'), 'a casa é a casa  dele');
+    expect(dropRepeats('não, não, não, não, não, não.'), 'não, não, não, não, não, não.');
+    expect(
+      dropRepeats('me ajuda, me ajuda, me ajuda, me ajuda'),
+      'me ajuda, me ajuda, me ajuda, me ajuda',
+    );
+    expect(
+      dropRepeats('A temperatura é -5. A temperatura é 5.'),
+      'A temperatura é -5. A temperatura é 5.',
+    );
+    expect(dropRepeats('A dose é .5. A dose é 5.'), 'A dose é .5. A dose é 5.');
+    expect(dropRepeats('Vai ou vai. Vai ou vai.'), 'Vai ou vai.');
+    expect(dropRepeats('...Vai testar agora. Vai testar agora.'), '...Vai testar agora.');
+  });
 }
 
 /// A decode that is past its last abort check: it ends well after a cancel.
@@ -814,5 +898,5 @@ class _DisposeSpy extends FakeModel {
   final void Function() onDispose;
 
   @override
-  void dispose() => onDispose();
+  Future<void> dispose() async => onDispose();
 }

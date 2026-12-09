@@ -1,0 +1,322 @@
+--- a/src/whisper.cpp
++++ b/src/whisper.cpp
+@@ -908,6 +908,11 @@
+     // [EXPERIMENTAL] speed-up techniques
+     int32_t exp_n_audio_ctx = 0; // 0 - use default
+ 
++    // PickScribe: the mel offset and window of the encoder output held in this state, so
++    // whisper_full can reuse the encoding that language detection made. -1 when the mel changed.
++    int encoded_seek = -1;
++    int encoded_n_ctx = 0;
++
+     whisper_vad_context * vad_context = nullptr;
+ 
+     struct vad_segment_info {
+@@ -2181,9 +2186,11 @@
+                         ggml_reshape_3d(ctx0, Qcur, n_state_head, n_head, n_ctx),
+                         0, 2, 1, 3);
+ 
++            // PickScribe: the flash attention copies keep the shape of their source, because the
++            // Hexagon NPU converts F32 to F16 only between tensors of the same shape.
+             if (wctx.params.flash_attn) {
+-                ggml_build_forward_expand(gf, ggml_cpy(ctx0, Kcur, ggml_view_1d(ctx0, kv_pad.k, n_ctx*n_state, 0)));
+-                ggml_build_forward_expand(gf, ggml_cpy(ctx0, Vcur, ggml_view_1d(ctx0, kv_pad.v, n_ctx*n_state, 0)));
++                ggml_build_forward_expand(gf, ggml_cpy(ctx0, Kcur, ggml_view_2d(ctx0, kv_pad.k, n_state, n_ctx, ggml_element_size(kv_pad.k)*n_state, 0)));
++                ggml_build_forward_expand(gf, ggml_cpy(ctx0, Vcur, ggml_view_2d(ctx0, kv_pad.v, n_state, n_ctx, ggml_element_size(kv_pad.v)*n_state, 0)));
+ 
+                 struct ggml_tensor * K =
+                     ggml_view_3d(ctx0, kv_pad.k,
+@@ -2363,10 +2370,10 @@
+         struct ggml_tensor * v;
+ 
+         if (wctx.params.flash_attn) {
+-            k = ggml_view_1d(ctx0, wstate.kv_cross.k, n_state*n_ctx,
++            k = ggml_view_2d(ctx0, wstate.kv_cross.k, n_state, n_ctx, ggml_element_size(wstate.kv_cross.k)*n_state,
+                     (ggml_element_size(wstate.kv_cross.k)*n_state)*(il*n_ctx_pad));
+ 
+-            v = ggml_view_1d(ctx0, wstate.kv_cross.v, n_state*n_ctx,
++            v = ggml_view_2d(ctx0, wstate.kv_cross.v, n_state, n_ctx, ggml_element_size(wstate.kv_cross.v)*n_state,
+                     (ggml_element_size(wstate.kv_cross.v)*n_state)*(il*n_ctx_pad));
+         } else {
+             Vcross = ggml_transpose(ctx0, ggml_reshape_2d(ctx0, Vcross, n_state, n_ctx));
+@@ -2516,7 +2523,12 @@
+     wstate.t_encode_us += ggml_time_us() - t_start_us;
+     wstate.n_encode++;
+ 
+-    return !(abort_callback && abort_callback(abort_callback_data));
++    if (abort_callback && abort_callback(abort_callback_data)) {
++        return false;
++    }
++    wstate.encoded_seek  = mel_offset;
++    wstate.encoded_n_ctx = wstate.exp_n_audio_ctx;
++    return true;
+ }
+ 
+ static struct ggml_cgraph * whisper_build_graph_decoder(
+@@ -2634,10 +2646,10 @@
+                 struct ggml_tensor * v;
+ 
+                 if (wctx.params.flash_attn) {
+-                    k = ggml_view_1d(ctx0, kv_self.k, n_tokens*n_state,
++                    k = ggml_view_2d(ctx0, kv_self.k, n_state, n_tokens, ggml_element_size(kv_self.k)*n_state,
+                             (ggml_element_size(kv_self.k)*n_state)*(il*n_ctx + kv_head));
+ 
+-                    v = ggml_view_1d(ctx0, kv_self.v, n_tokens*n_state,
++                    v = ggml_view_2d(ctx0, kv_self.v, n_state, n_tokens, ggml_element_size(kv_self.v)*n_state,
+                             (ggml_element_size(kv_self.v)*n_state)*(il*n_ctx + kv_head));
+                 } else {
+                     Vcur = ggml_transpose(ctx0, ggml_reshape_2d(ctx0, Vcur, n_state, n_tokens));
+@@ -4014,6 +4026,7 @@
+ }
+ 
+ int whisper_pcm_to_mel_with_state(struct whisper_context * ctx, struct whisper_state * state, const float * samples, int n_samples, int n_threads) {
++    state->encoded_seek = -1;
+     if (!log_mel_spectrogram(*state, samples, n_samples, WHISPER_SAMPLE_RATE, WHISPER_N_FFT, WHISPER_HOP_LENGTH, ctx->model.filters.n_mel, n_threads, ctx->model.filters, false, state->mel)) {
+         WHISPER_LOG_ERROR("%s: failed to compute mel spectrogram\n", __func__);
+         return -1;
+@@ -4037,6 +4050,7 @@
+         return -1;
+     }
+ 
++    state->encoded_seek  = -1;
+     state->mel.n_len     = n_len;
+     state->mel.n_len_org = n_len;
+     state->mel.n_mel     = n_mel;
+@@ -7224,8 +7238,9 @@
+             }
+         }
+ 
+-        // encode audio features starting at offset seek
+-        if (!whisper_encode_internal(*ctx, *state, seek, params.n_threads, params.abort_callback, params.abort_callback_user_data)) {
++        // encode audio features starting at offset seek, unless the state already holds them
++        const bool encoded = state->encoded_seek == seek && state->encoded_n_ctx == state->exp_n_audio_ctx;
++        if (!encoded && !whisper_encode_internal(*ctx, *state, seek, params.n_threads, params.abort_callback, params.abort_callback_user_data)) {
+             WHISPER_LOG_ERROR("%s: failed to encode\n", __func__);
+             return -6;
+         }
+@@ -9393,3 +9408,14 @@
+     fputs(text, stderr);
+     fflush(stderr);
+ }
++
++// PickScribe: the time and fallback counters of a state, so the app can log where the time of
++// a transcription went. They add up over the life of the state.
++extern "C" void whisper_pickscribe_counters(struct whisper_state * state, int64_t * out) {
++    out[0] = state->t_encode_us;
++    out[1] = state->t_decode_us + state->t_batchd_us;
++    out[2] = state->t_prompt_us;
++    out[3] = state->n_fail_p;
++    out[4] = state->n_fail_h;
++    out[5] = state->n_encode;
++}
+--- a/ggml/include/ggml-hexagon.h
++++ b/ggml/include/ggml-hexagon.h
+@@ -14,6 +14,15 @@
+ 
+ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_hexagon_reg(void);
+ 
++// PickScribe: full NPU clocks while busy; otherwise the NPU may slow down and sleep.
++GGML_BACKEND_API void ggml_backend_hexagon_set_busy(bool busy);
++
++// PickScribe: opens the NPU sessions again after ggml_backend_hexagon_close. False on failure.
++GGML_BACKEND_API bool ggml_backend_hexagon_open(void);
++
++// PickScribe: closes the NPU sessions once no NPU buffer or backend is left.
++GGML_BACKEND_API void ggml_backend_hexagon_close(void);
++
+ #ifdef  __cplusplus
+ }
+ #endif
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -3127,7 +3127,19 @@
+         }
+         devices[i].iface   = ggml_backend_hexagon_device_i;
+         devices[i].reg     = reg;
+-        devices[i].context = new ggml_backend_hexagon_device_context(i, opt_device_configs[i], &devices[i]);
++        // PickScribe: the session opens here, not on first use, so a phone whose NPU session
++        // fails to open has no NPU device and runs on the CPU instead of aborting.
++        auto dev_ctx = new ggml_backend_hexagon_device_context(i, opt_device_configs[i], &devices[i]);
++        devices[i].context = dev_ctx;
++        try {
++            dev_ctx->session();
++        } catch (const std::exception & e) {
++            GGML_LOG_WARN("ggml-hex: device %zu unavailable: %s\n", i, e.what());
++            delete dev_ctx;
++            devices[i].context = nullptr;
++            opt_ndev = i;
++            break;
++        }
+     }
+ 
+ }
+@@ -3142,6 +3154,63 @@
+     }
+ }
+ 
++// PickScribe: full clocks while busy; otherwise the NPU may slow down and sleep.
++void ggml_backend_hexagon_set_busy(bool busy) {
++    ggml_backend_reg_t reg = ggml_backend_hexagon_reg();
++    if (!reg || !reg->context) {
++        return;
++    }
++    auto hreg = static_cast<ggml_hexagon_registry *>(reg->context);
++    for (size_t i = 0; i < opt_ndev; i++) {
++        auto dev_ctx = static_cast<ggml_backend_hexagon_device_context *>(hreg->devices[i].context);
++        if (dev_ctx && dev_ctx->sess && dev_ctx->sess->valid_iface) {
++            int err = htp_iface_power(dev_ctx->sess->handle, busy ? 1 : 0);
++            if (err != 0) {
++                GGML_LOG_WARN("ggml-hex: %s power vote failed: 0x%08x\n", dev_ctx->c_name(), (unsigned) err);
++            }
++        }
++    }
++}
++
++// PickScribe: opens the NPU sessions that ggml_backend_hexagon_close closed. False when one
++// fails to open, so the caller runs on the CPU.
++bool ggml_backend_hexagon_open(void) {
++    ggml_backend_reg_t reg = ggml_backend_hexagon_reg();
++    if (!reg || !reg->context || opt_ndev == 0) {
++        return false;
++    }
++    auto hreg = static_cast<ggml_hexagon_registry *>(reg->context);
++    for (size_t i = 0; i < opt_ndev; i++) {
++        auto dev_ctx = static_cast<ggml_backend_hexagon_device_context *>(hreg->devices[i].context);
++        if (!dev_ctx) {
++            return false;
++        }
++        try {
++            dev_ctx->session();
++        } catch (const std::exception & e) {
++            GGML_LOG_WARN("ggml-hex: %s unavailable: %s\n", dev_ctx->c_name(), e.what());
++            return false;
++        }
++    }
++    return true;
++}
++
++// PickScribe: closes the NPU sessions, which stops the NPU's thread and frees its memory.
++// Call it only when no NPU buffer or backend is left, such as after whisper_free.
++void ggml_backend_hexagon_close(void) {
++    ggml_backend_reg_t reg = ggml_backend_hexagon_reg();
++    if (!reg || !reg->context) {
++        return;
++    }
++    auto hreg = static_cast<ggml_hexagon_registry *>(reg->context);
++    for (size_t i = 0; i < opt_ndev; i++) {
++        auto dev_ctx = static_cast<ggml_backend_hexagon_device_context *>(hreg->devices[i].context);
++        if (dev_ctx) {
++            dev_ctx->sess.reset();
++        }
++    }
++}
++
+ static const char * ggml_backend_hexagon_reg_get_name(ggml_backend_reg_t reg) {
+     return "HTP";
+     GGML_UNUSED(reg);
+--- a/ggml/src/ggml-hexagon/htp/htp_iface.idl
++++ b/ggml/src/ggml-hexagon/htp/htp_iface.idl
+@@ -18,6 +18,7 @@
+     AEEResult profiler(in uint32 mode, in htp_iface_pmu_conf pmu);
+     AEEResult etm(in uint32 enable);
+     AEEResult hwinfo(rout uint32 n_threads, rout uint32 n_hvx, rout uint32 n_hmx, rout uint64 vtcm_size);
++    AEEResult power(in uint32 busy);
+ };
+ 
+ #endif /* HTP_IDL */
+--- a/ggml/src/ggml-hexagon/htp/main.c
++++ b/ggml/src/ggml-hexagon/htp/main.c
+@@ -442,6 +442,53 @@
+ 
+ #undef HTP_POWER_PROFILE_ENTRY
+ 
++// PickScribe: the clock and sleep votes of a session. The session stays open while the app
++// runs, so between dictations it drops its votes and lets the NPU sleep.
++static const struct htp_power_profile * htp_busy_profile = &htp_power_profiles[HTP_POWER_MODE_BURST];
++
++static const struct htp_power_profile htp_idle_profile = {
++    .dcvs_enable        = TRUE,
++    .bus_min_corner     = HAP_DCVS_VCORNER_DISABLE,
++    .bus_max_corner     = HAP_DCVS_VCORNER_DISABLE,
++    .bus_target_corner  = HAP_DCVS_VCORNER_DISABLE,
++    .core_min_corner    = HAP_DCVS_VCORNER_DISABLE,
++    .core_max_corner    = HAP_DCVS_VCORNER_DISABLE,
++    .core_target_corner = HAP_DCVS_VCORNER_DISABLE,
++    .sleep_disable      = FALSE,
++};
++
++static int htp_power_dcvs(void * ctx, const struct htp_power_profile * pwr) {
++    HAP_power_request_t request;
++    memset(&request, 0, sizeof(request));
++
++    request.type                              = HAP_power_set_DCVS_v3;
++    request.dcvs_v3.set_dcvs_enable           = TRUE;
++    request.dcvs_v3.dcvs_enable               = pwr->dcvs_enable;
++    request.dcvs_v3.set_bus_params            = TRUE;
++    request.dcvs_v3.bus_params.min_corner     = pwr->bus_min_corner;
++    request.dcvs_v3.bus_params.max_corner     = pwr->bus_max_corner;
++    request.dcvs_v3.bus_params.target_corner  = pwr->bus_target_corner;
++    request.dcvs_v3.set_core_params           = TRUE;
++    request.dcvs_v3.core_params.min_corner    = pwr->core_min_corner;
++    request.dcvs_v3.core_params.max_corner    = pwr->core_max_corner;
++    request.dcvs_v3.core_params.target_corner = pwr->core_target_corner;
++    request.dcvs_v3.set_sleep_disable         = TRUE;
++    request.dcvs_v3.sleep_disable             = pwr->sleep_disable;
++
++#if (__HEXAGON_ARCH__ >= 79)
++    HAP_set_dcvs_v3_protected_bus_corners(&request, 1);
++#endif
++    return HAP_power_set(ctx, &request);
++}
++
++AEEResult htp_iface_power(remote_handle64 handle, uint32_t busy) {
++    struct htp_handle * h = (struct htp_handle *) handle;
++    if (!h || !h->ctx) {
++        return AEE_EBADPARM;
++    }
++    return htp_power_dcvs((void *) h->ctx, busy ? htp_busy_profile : &htp_idle_profile);
++}
++
+ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp_queue_id, uint32_t n_hvx, uint32_t n_hmx, uint64_t vtcm_size, uint64_t max_vmem, uint32_t power_mode) {
+     struct htp_handle * h = (struct htp_handle *) handle;
+     if (!h) {
+@@ -592,26 +639,8 @@
+     // DCVS setup
+     {
+         HAP_power_request_t request;
+-        memset(&request, 0, sizeof(request));
+-
+-        request.type                              = HAP_power_set_DCVS_v3;
+-        request.dcvs_v3.set_dcvs_enable           = TRUE;
+-        request.dcvs_v3.dcvs_enable               = pwr->dcvs_enable;
+-        request.dcvs_v3.set_bus_params            = TRUE;
+-        request.dcvs_v3.bus_params.min_corner     = pwr->bus_min_corner;
+-        request.dcvs_v3.bus_params.max_corner     = pwr->bus_max_corner;
+-        request.dcvs_v3.bus_params.target_corner  = pwr->bus_target_corner;
+-        request.dcvs_v3.set_core_params           = TRUE;
+-        request.dcvs_v3.core_params.min_corner    = pwr->core_min_corner;
+-        request.dcvs_v3.core_params.max_corner    = pwr->core_max_corner;
+-        request.dcvs_v3.core_params.target_corner = pwr->core_target_corner;
+-        request.dcvs_v3.set_sleep_disable         = TRUE;
+-        request.dcvs_v3.sleep_disable             = pwr->sleep_disable;
+-
+-#if (__HEXAGON_ARCH__ >= 79)
+-        HAP_set_dcvs_v3_protected_bus_corners(&request, 1);
+-#endif
+-        if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
++        htp_busy_profile = pwr;
++        if ((err = htp_power_dcvs(ctx, pwr)) != 0) {
+             htp_iface_stop(handle);
+             return err;
+         }
+@@ -1489,7 +1518,9 @@
+         uint32_t num_buffers = 0;
+         uint32_t message_length = 0;
+ 
+-        int err = dspqueue_peek(ctx->dsp_queue, &flags, &num_buffers, &message_length, 50000);
++        // PickScribe: waits up to 1 s, not 50 ms, so an idle session wakes the NPU less often.
++        // It only delays htp_iface_stop.
++        int err = dspqueue_peek(ctx->dsp_queue, &flags, &num_buffers, &message_length, 1000000);
+         if (err == 0) {
+             process_ops(ctx);
+         } else if (err == AEE_EWOULDBLOCK || err == AEE_EEXPIRED) {

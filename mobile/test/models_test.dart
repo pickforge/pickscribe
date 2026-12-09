@@ -42,8 +42,8 @@ void main() {
     expect(kept.existsSync(), isTrue);
   });
 
-  test('the streaming model is recommended and listed first', () {
-    expect(recommendedModel, nemotron);
+  test('Whisper Large Turbo is recommended and the streaming model is listed first', () {
+    expect(recommendedModel, largeTurbo);
     expect(models.first, nemotron);
     expect(modelById('nemotron-3.5-streaming-560ms-int8'), nemotron);
     expect(nemotron.bytes, 682215356);

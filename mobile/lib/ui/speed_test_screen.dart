@@ -130,7 +130,7 @@ class _SpeedTestScreenState extends State<SpeedTestScreen> {
           ),
         );
       } finally {
-        whisper.dispose();
+        await whisper.dispose();
       }
     } on WhisperException catch (error) {
       _add(_Result(model.name, error.message, '', error: true));
