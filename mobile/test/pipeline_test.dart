@@ -248,6 +248,35 @@ void main() {
     expect(model.calls[1].prompt, contains('Primeira parte.'));
   });
 
+  test('a tail transcribed during the pause before the stop tap is the text', () async {
+    model = FakeModel(['Pronto.']);
+    pipeline.begin(60);
+    stream(60, Float32List.fromList([...tone(3), ...tone(0.5, loud: false)]));
+    await pumpEventQueue();
+    // The tail went out in the pause, and its text shows.
+    expect(model.calls, hasLength(1));
+    expect(partials.last, {'session': 60, 'text': 'Pronto.'});
+    final result = await pipeline.finish(60, tone(0.2, loud: false));
+    expect(result['text'], 'Pronto.');
+    expect(model.calls, hasLength(1));
+  });
+
+  test('speech after a tail stops it, and the stop tap hears it all', () async {
+    model = FakeModel(['Meia frase.', 'Frase inteira.'])..gate = Completer();
+    pipeline.begin(61);
+    stream(61, Float32List.fromList([...tone(3), ...tone(0.5, loud: false)]));
+    await pumpEventQueue();
+    expect(model.calls, hasLength(1));
+    stream(61, tone(1));
+    // The running tail was stopped, so the next part does not wait for it.
+    expect(model.aborted, isTrue);
+    model.gate!.complete();
+    final result = await pipeline.finish(61, tone(0.2, loud: false));
+    expect(result['text'], 'Frase inteira.');
+    expect(model.calls, hasLength(2));
+    expect(model.calls[1].samples, greaterThan(model.calls[0].samples));
+  });
+
   test('a silent end after speech is not transcribed', () async {
     model = FakeModel(['Só isso.']);
     pipeline.begin(3);

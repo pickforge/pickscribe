@@ -78,6 +78,30 @@ void main() {
     expect(levels.cut(0)! / rate, closeTo(6.3, 0.05));
   });
 
+  test('a pause after long speech with none is found', () {
+    final levels = measure(recording([(10, true), (0.6, false)]));
+    expect(levels.settled(0), isTrue);
+    expect(levels.cut(0)! / rate, closeTo(10.27, 0.05));
+  });
+
+  test('a soft last phrase over a noisy room is kept', () {
+    // Noise near -45 dB, speech near -20 dB, then a closing phrase near -36 dB.
+    final random = Random(7);
+    double noise() => (random.nextDouble() - 0.5) * 0.02;
+    double tone(int i, double peak) => peak * sin(2 * pi * 220 * i / rate);
+    final audio = Float32List.fromList([
+      for (var i = 0; i < rate; i++) noise(),
+      for (var i = 0; i < 3 * rate; i++) tone(i, 0.14) + noise(),
+      for (var i = 0; i < rate; i++) noise(),
+      for (var i = 0; i < rate; i++) tone(i, 0.022) + noise(),
+      for (var i = 0; i < rate ~/ 2; i++) noise(),
+    ]);
+    final levels = measure(audio);
+    final (_, to) = levels.speech(0, audio.length)!;
+    expect(to, greaterThanOrEqualTo(6 * rate));
+    expect(levels.spoken(5 * rate, 6 * rate), greaterThan(rate ~/ 2));
+  });
+
   test('without a clear pause, everything counts as speech', () {
     final audio = recording([(5, true)]);
     final levels = measure(audio);
