@@ -59,11 +59,13 @@ int whisperThreads(int setting, {required int bigCores, required int thermal}) {
 
 /// Keeps one copy of a phrase of three or more words that comes again right after itself.
 /// On a short part, Whisper can loop and write the same sentence several times, even after
-/// its fallbacks. Case and punctuation do not count when phrases are compared.
+/// its fallbacks. Case and punctuation do not count when phrases are compared. Whisper also
+/// writes "..." for a pause, often many times in a row, so a word of only dots goes too.
 String dropRepeats(String text) {
-  final words = text.split(RegExp(r'\s+')).where((word) => word.isNotEmpty).toList();
+  final all = text.split(RegExp(r'\s+')).where((word) => word.isNotEmpty).toList();
+  final words = all.where((word) => !_dots.hasMatch(word)).toList();
   final keys = words.map(_wordKey).toList();
-  var changed = false;
+  var changed = words.length < all.length;
   var found = true;
   while (found) {
     found = false;
@@ -81,6 +83,8 @@ String dropRepeats(String text) {
   }
   return changed ? words.join(' ') : text;
 }
+
+final _dots = RegExp(r'^[.…]+$');
 
 // Punctuation and quotes around a word. A sign or a decimal point before a number stays.
 final _wordEdges = RegExp(r"""^(?:[;:!?…"'“”‘’«»()\[\]]|[.,](?!\d))+|[.,;:!?…"'“”‘’«»()\[\]]+$""");

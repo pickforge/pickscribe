@@ -868,6 +868,10 @@ void main() {
     expect(dropRepeats('vai testar agora, Vai testar agora. Pronto'), 'vai testar agora, Pronto');
     // Short repeats and words that only come back later stay.
     expect(dropRepeats('não, não, não. Sim'), 'não, não, não. Sim');
+    // Whisper writes dots for a pause.
+    expect(dropRepeats('Tá vendo? ... ... … Então'), 'Tá vendo? Então');
+    expect(dropRepeats('... ...'), '');
+    expect(dropRepeats('sei lá... fim'), 'sei lá... fim');
     expect(dropRepeats('a casa é a casa  dele'), 'a casa é a casa  dele');
     expect(dropRepeats('não, não, não, não, não, não.'), 'não, não, não, não, não, não.');
     expect(
