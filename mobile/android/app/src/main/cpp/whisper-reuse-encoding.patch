@@ -54,3 +54,18 @@
              WHISPER_LOG_ERROR("%s: failed to encode\n", __func__);
              return -6;
          }
+@@ -9001,3 +9014,14 @@
+     fputs(text, stderr);
+     fflush(stderr);
+ }
++
++// PickScribe: the time and fallback counters of a state, so the app can log where the time of
++// a transcription went. They add up over the life of the state.
++extern "C" void whisper_pickscribe_counters(struct whisper_state * state, int64_t * out) {
++    out[0] = state->t_encode_us;
++    out[1] = state->t_decode_us + state->t_batchd_us;
++    out[2] = state->t_prompt_us;
++    out[3] = state->n_fail_p;
++    out[4] = state->n_fail_h;
++    out[5] = state->n_encode;
++}

@@ -12,6 +12,8 @@
 
 #include <sched.h>
 
+#include <android/log.h>
+
 #if defined(__aarch64__)
 #include <asm/hwcap.h>
 #include <sys/auxv.h>
@@ -20,6 +22,10 @@
 #include "whisper.h"
 
 #define PS_API extern "C" __attribute__((visibility("default")))
+
+// From whisper-reuse-encoding.patch: encode µs, decode µs, prompt µs, logprob fallbacks,
+// entropy fallbacks, and encoder runs, added up over the life of the state.
+extern "C" void whisper_pickscribe_counters(struct whisper_state *state, int64_t *out);
 
 // A loaded model with the state that every dictation reuses, so the compute buffers are
 // allocated once. `abort` stops a transcription in progress.
@@ -177,6 +183,9 @@ PS_API int32_t ps_transcribe(Model *model, const float *pcm, int32_t n_samples,
     }
     whisper_context *ctx = model->ctx;
     whisper_state *state = model->state;
+    int64_t before[6];
+    whisper_pickscribe_counters(state, before);
+    const int64_t started = ggml_time_us();
     const int32_t window = window_for(ctx, n_samples);
     const std::vector<std::string> codes = split_codes(languages);
     const int single = codes.size() == 1 ? whisper_lang_id(codes[0].c_str()) : -1;
@@ -210,6 +219,19 @@ PS_API int32_t ps_transcribe(Model *model, const float *pcm, int32_t n_samples,
     if (whisper_full_with_state(ctx, state, params, detect ? nullptr : pcm, detect ? 0 : n_samples) != 0) {
         return should_abort(model) ? 5 : 3;
     }
+    // Timings only: logs never hold dictated text.
+    int64_t after[6];
+    whisper_pickscribe_counters(state, after);
+    __android_log_print(ANDROID_LOG_INFO, "PickScribe",
+                        "whisper: %d ms audio, window %d, %d threads, %lld ms in all, encode %lld ms "
+                        "in %lld runs, decode %lld ms, prompt %lld ms, fallbacks %lld logprob %lld "
+                        "entropy",
+                        n_samples / 16, window, threads,
+                        (long long)((ggml_time_us() - started) / 1000),
+                        (long long)((after[0] - before[0]) / 1000), (long long)(after[5] - before[5]),
+                        (long long)((after[1] - before[1]) / 1000),
+                        (long long)((after[2] - before[2]) / 1000), (long long)(after[3] - before[3]),
+                        (long long)(after[4] - before[4]));
     std::string text;
     const int segments = whisper_full_n_segments_from_state(state);
     for (int i = 0; i < segments; ++i) {
