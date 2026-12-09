@@ -1,10 +1,13 @@
 name: Release
 
 # A v* tag builds the Linux daemon and the Android app, signs the update manifest, and creates
-# a draft release. A person publishes the draft; clients only see published releases.
+# a draft release. A person publishes the draft; clients only see published releases. A pull
+# request that changes this workflow runs the builds without the draft.
 on:
   push:
     tags: ['v*']
+  pull_request:
+    paths: ['.github/workflows/release.yml']
 
 permissions:
   contents: read
@@ -29,10 +32,10 @@ jobs:
       - name: Match the tag with Cargo.toml and pubspec.yaml
         id: check
         run: |
-          version=${GITHUB_REF_NAME#v}
           cargo=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           pubspec=$(sed -n 's/^version: \(.*\)+\(.*\)/\1 \2/p' mobile/pubspec.yaml)
           read -r name code <<<"$pubspec"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then version=${GITHUB_REF_NAME#v}; else version=$cargo; fi
           IFS=. read -r major minor patch <<<"$version"
           [ "$cargo" = "$version" ] || { echo "Cargo.toml has $cargo, tag is $version"; exit 1; }
           [ "$name" = "$version" ] || { echo "pubspec.yaml has $name, tag is $version"; exit 1; }
@@ -143,6 +146,7 @@ jobs:
   draft:
     name: Draft release
     needs: [version, linux, android]
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
