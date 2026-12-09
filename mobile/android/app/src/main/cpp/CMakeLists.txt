@@ -12,8 +12,8 @@ FetchContent_Declare(
     URL https://github.com/ggml-org/whisper.cpp/archive/refs/tags/v1.8.3.tar.gz
     URL_HASH SHA256=870ba21409cdf66697dc4db15ebdb13bc67037d76c7cc63756c81471d8f1731a
     # Lets whisper_full reuse the encoding that language detection made, instead of encoding
-    # the same audio twice. The patch step runs only on a fresh download, so delete
-    # android/app/.cxx after editing the patch.
+    # the same audio twice, and exposes the time and fallback counters for the log. The patch
+    # step runs only on a fresh download, so delete android/app/.cxx after editing the patch.
     PATCH_COMMAND ${CMAKE_COMMAND} -DSOURCE=<SOURCE_DIR>
         -DPATCH=${CMAKE_CURRENT_SOURCE_DIR}/whisper-reuse-encoding.patch
         -P ${CMAKE_CURRENT_SOURCE_DIR}/patch-whisper.cmake
@@ -33,6 +33,6 @@ endif()
 FetchContent_MakeAvailable(whisper)
 
 add_library(pickscribe_whisper SHARED pickscribe_whisper.cpp)
-target_link_libraries(pickscribe_whisper PRIVATE whisper)
+target_link_libraries(pickscribe_whisper PRIVATE whisper log)
 target_compile_options(pickscribe_whisper PRIVATE -O3 -fvisibility=hidden)
 target_link_options(pickscribe_whisper PRIVATE -Wl,--gc-sections -Wl,-z,max-page-size=16384)
