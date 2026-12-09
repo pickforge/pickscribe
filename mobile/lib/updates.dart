@@ -271,13 +271,23 @@ class Updater extends ChangeNotifier {
   /// still passes the check.
   @visibleForTesting
   Future<File> download(Release release, void Function(double progress) onProgress) async {
+    // A cancel or a newer run bumps [_runs]. This run then stops before it touches the
+    // shared folder again, even when the cancel came before its HTTP client existed.
+    final run = _runs;
+    void stopIfCancelled() {
+      if (run != _runs) throw const _Cancelled();
+    }
+
     await dir.create(recursive: true);
+    stopIfCancelled();
     final apk = File('${dir.path}/pickscribe-${release.version}.apk');
     if (await apk.exists()) {
       if (await apk.length() == release.size && await _hashOf(apk) == release.sha256) return apk;
     }
+    stopIfCancelled();
     await _clear();
     await dir.create(recursive: true);
+    stopIfCancelled();
     final part = File('${apk.path}.${++_downloads}.part');
     final client = _client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
     try {
@@ -372,6 +382,10 @@ class Updater extends ChangeNotifier {
 
 class _SizeMismatch implements Exception {
   const _SizeMismatch();
+}
+
+class _Cancelled implements Exception {
+  const _Cancelled();
 }
 
 class _DigestSink implements Sink<Digest> {
