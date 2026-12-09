@@ -861,6 +861,27 @@ void main() {
     expect(whisperThreads(6, bigCores: 0, thermal: 1), 6);
     expect(whisperThreads(0, bigCores: 0, thermal: 0), 1);
   });
+
+  test('a phrase Whisper repeats in a loop is kept once', () {
+    const phrase = 'E aí, a gente vai testar, grava aí 20 segundos.';
+    expect(dropRepeats('Último cenário. $phrase $phrase $phrase'), 'Último cenário. $phrase');
+    expect(dropRepeats('vai testar agora, Vai testar agora. Pronto'), 'vai testar agora, Pronto');
+    // Short repeats and words that only come back later stay.
+    expect(dropRepeats('não, não, não. Sim'), 'não, não, não. Sim');
+    expect(dropRepeats('a casa é a casa  dele'), 'a casa é a casa  dele');
+    expect(dropRepeats('não, não, não, não, não, não.'), 'não, não, não, não, não, não.');
+    expect(
+      dropRepeats('me ajuda, me ajuda, me ajuda, me ajuda'),
+      'me ajuda, me ajuda, me ajuda, me ajuda',
+    );
+    expect(
+      dropRepeats('A temperatura é -5. A temperatura é 5.'),
+      'A temperatura é -5. A temperatura é 5.',
+    );
+    expect(dropRepeats('A dose é .5. A dose é 5.'), 'A dose é .5. A dose é 5.');
+    expect(dropRepeats('Vai ou vai. Vai ou vai.'), 'Vai ou vai.');
+    expect(dropRepeats('...Vai testar agora. Vai testar agora.'), '...Vai testar agora.');
+  });
 }
 
 /// A decode that is past its last abort check: it ends well after a cancel.

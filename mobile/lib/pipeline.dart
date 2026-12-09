@@ -493,7 +493,7 @@ class Pipeline {
     }
     // A decode that was past its last abort check ends well after a cancel.
     if (job <= _cancelledThrough) throw _cancelled();
-    return transcription.text;
+    return dropRepeats(transcription.text);
   }
 
   /// Runs [work] after every earlier job, unless a cancel comes first.
