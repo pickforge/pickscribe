@@ -235,10 +235,14 @@ void main() {
     pipeline.begin(2);
     stream(2, Float32List.fromList([...tone(7), ...tone(1, loud: false)]));
     await pumpEventQueue();
-    // The first part went out at the pause, before the user stopped.
+    // The first part went out at the pause, before the user stopped, and its text shows.
     expect(model.calls, hasLength(1));
+    expect(partials, [
+      {'session': 2, 'text': 'Primeira parte.'},
+    ]);
     final result = await pipeline.finish(2, tone(3));
     expect(result['text'], 'Primeira parte. segunda parte.');
+    expect(partials.last, {'session': 2, 'text': 'Primeira parte. segunda parte.'});
     // The second part picks its own language and continues the first part's text.
     expect(model.calls[1].languages, ['pt', 'en']);
     expect(model.calls[1].prompt, contains('Primeira parte.'));

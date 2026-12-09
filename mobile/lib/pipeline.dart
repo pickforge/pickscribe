@@ -246,6 +246,7 @@ class Pipeline {
     // Timings only: logs never hold dictated text.
     debugPrint(
       'PickScribe: ${settings.settings.model}, ${audioMs}ms audio in ${parts.length} parts, '
+      'first text ${recording.firstTextMs ?? '-'}ms after begin, '
       '${clock.elapsedMilliseconds}ms after stop',
     );
     return _keep(transcript, audioMs, app, cancels);
@@ -360,6 +361,10 @@ class Pipeline {
     if (text.isEmpty) return text;
     // The end of the text so far, so the next part continues the sentence.
     recording.context = text.substring(max(0, text.length - 200));
+    // Parts end in order, so the caption grows by one part at each pause.
+    recording.heard = recording.heard.isEmpty ? text : '${recording.heard} $text';
+    recording.firstTextMs ??= recording.clock.elapsedMilliseconds;
+    _caption(recording.session, recording.heard);
     return text;
   }
 
@@ -453,10 +458,15 @@ class Pipeline {
     final dictation = _dictation;
     if (dictation == null || dictation.session != partial.session) return;
     dictation.firstPartialMs ??= dictation.clock.elapsedMilliseconds;
+    _caption(partial.session, partial.text);
+  }
+
+  /// Shows the end of [heard] beside the bubble of [session].
+  void _caption(int session, String heard) {
     // The caption shows the spellings that the field will get.
-    final text = dictionary.dictionary.apply(partial.text);
+    final text = dictionary.dictionary.apply(heard);
     pipelineChannel.invokeMethod('partial', {
-      'session': partial.session,
+      'session': session,
       'text': text.substring(max(0, text.length - 200)),
     }).ignore();
   }
@@ -573,6 +583,11 @@ class _Recording {
   int partStart = 0;
 
   String context = '';
+
+  /// The text of the parts transcribed so far, for the caption.
+  String heard = '';
+  final clock = Stopwatch()..start();
+  int? firstTextMs;
 
   void add(Float32List pcm) {
     if (length + pcm.length > _audio.length) {
