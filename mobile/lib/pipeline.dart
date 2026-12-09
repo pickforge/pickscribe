@@ -33,9 +33,15 @@ class Pipeline {
     ModelLoader? loadModel,
     LiveLoader? loadLive,
     int Function()? countBigCores,
+    this.restAfter = const Duration(minutes: 5),
   }) : _loadModel = loadModel ?? Whisper.load,
        _loadLive = loadLive ?? LiveEngine.load,
        _countBigCores = countBigCores ?? bigCores;
+
+  /// How long the models stay loaded after the last dictation or bubble. A loaded Whisper
+  /// model holds about 1 GB, and on the NPU it keeps a session open there. Loading again
+  /// takes a few seconds, while the user speaks.
+  final Duration restAfter;
 
   final ModelManager models;
   final SettingsStore settings;
@@ -68,6 +74,7 @@ class Pipeline {
   int _suspended = 0;
   Future<void> _suspensions = Future.value();
   bool _warmWaits = false;
+  Timer? _rest;
   Completer<void>? _idle;
   int _begins = 0;
 
@@ -166,11 +173,21 @@ class Pipeline {
     final model = _suspended > 0 ? null : _currentModel();
     if (model is! StreamingModel || models.dirOf(model).path != _livePath) _freeLive();
     _freeWhisper(keep: model is WhisperModel ? models.fileOf(model).path : null);
+    // The rest counts from the end of the last dictation, so showing the bubble keeps no
+    // model loaded.
+    _rest ??= Timer(restAfter, () {
+      _rest = null;
+      if (_busy) return;
+      _freeLive();
+      _freeWhisper();
+    });
   }
 
   /// Starts recording [session] and loads the model while the user speaks. [thermal] is
   /// Android's thermal status, which lowers the Whisper thread count on a hot phone.
   void begin(int session, {int thermal = 0}) {
+    _rest?.cancel();
+    _rest = null;
     _staged = null;
     _begins++;
     final model = _currentModel();
@@ -498,11 +515,12 @@ class Pipeline {
   /// Frees Whisper, unless the loaded model is [keep]. Completes when it has gone.
   Future<void> _freeWhisper({String? keep}) {
     // Not through _enqueue, so a cancel cannot skip it.
-    return _queue = _queue.then((_) {
+    return _queue = _queue.then((_) async {
       if (_loadedPath == keep) return;
-      _model?.dispose();
+      final model = _model;
       _model = null;
       _loadedPath = null;
+      await model?.dispose();
     });
   }
 
@@ -622,9 +640,10 @@ class Pipeline {
 
   Future<Transcriber> _load(String path) async {
     if (_loadedPath != path) {
-      _model?.dispose();
+      final old = _model;
       _model = null;
       _loadedPath = null;
+      await old?.dispose();
       _model = await _loadModel(path);
       _loadedPath = path;
     }

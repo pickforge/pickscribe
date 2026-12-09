@@ -43,7 +43,7 @@ class FakeModel implements Transcriber {
   void clearAbort() => aborted = false;
 
   @override
-  void dispose() {}
+  Future<void> dispose() async {}
 }
 
 /// Records each call and answers finish with [text], or waits for [gate] first.
@@ -424,6 +424,36 @@ void main() {
     await models.delete(whisperModel);
     pipeline.warm();
     await pumpEventQueue();
+    expect(disposed, isTrue);
+  });
+
+  test('Whisper is freed once the rest time after a dictation has passed', () async {
+    var disposed = false;
+    model = _DisposeSpy(['Primeiro.', 'Segundo.'], () => disposed = true);
+    pipeline = Pipeline(
+      models: models,
+      settings: settings,
+      dictionary: dictionary,
+      history: history,
+      loadModel: (_) async {
+        loads++;
+        return model;
+      },
+      countBigCores: () => 8,
+      restAfter: const Duration(milliseconds: 50),
+    );
+    pipeline.begin(63);
+    stream(63, tone(1));
+    await pipeline.finish(63, tone(0.1));
+    // A dictation that begins before the rest time keeps the model.
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    pipeline.begin(64);
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+    expect(disposed, isFalse);
+    stream(64, tone(1));
+    expect((await pipeline.finish(64, tone(0.1)))['text'], 'Segundo.');
+    expect(loads, 1);
+    await Future<void>.delayed(const Duration(milliseconds: 80));
     expect(disposed, isTrue);
   });
 
@@ -847,5 +877,5 @@ class _DisposeSpy extends FakeModel {
   final void Function() onDispose;
 
   @override
-  void dispose() => onDispose();
+  Future<void> dispose() async => onDispose();
 }

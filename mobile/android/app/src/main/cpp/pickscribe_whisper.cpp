@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -27,6 +28,9 @@
 
 #define PS_API extern "C" __attribute__((visibility("default")))
 
+// The CPU threads that work beside the NPU.
+constexpr int32_t kNpuThreads = 2;
+
 // From whisper-pickscribe.patch: encode µs, decode µs, prompt µs, logprob fallbacks,
 // entropy fallbacks, and encoder runs, added up over the life of the state.
 extern "C" void whisper_pickscribe_counters(struct whisper_state *state, int64_t *out);
@@ -43,7 +47,7 @@ struct Model {
 namespace {
 
 // Full NPU clocks while busy. Between dictations the NPU may slow down and sleep, since the
-// app keeps the model loaded all day.
+// model stays loaded for a few minutes after each dictation.
 void set_npu_busy(bool npu, bool busy) {
 #ifdef PICKSCRIBE_NPU
     if (npu) ggml_backend_hexagon_set_busy(busy);
@@ -168,28 +172,55 @@ PS_API int32_t ps_big_cores() {
                                               [highest](long c) { return c * 10 >= highest * 7; }));
 }
 
-// True when the Hexagon NPU of a Snapdragon phone opened. Builds without the Hexagon SDK and
-// other phones have no such device.
-static bool has_npu() {
+// Every loaded model shares one NPU session, so it stays open while any of them holds it.
+static std::mutex npu_lock;
+static int npu_users = 0;
+
+// Opens the Hexagon NPU of a Snapdragon phone. False for builds without the Hexagon SDK, for
+// other phones, and when the NPU fails to open.
+static bool open_npu() {
+#ifdef PICKSCRIBE_NPU
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-        if (strncmp(ggml_backend_dev_name(ggml_backend_dev_get(i)), "HTP", 3) == 0) return true;
+        if (strncmp(ggml_backend_dev_name(ggml_backend_dev_get(i)), "HTP", 3) == 0) {
+            const std::lock_guard<std::mutex> guard(npu_lock);
+            if (!ggml_backend_hexagon_open()) return false;
+            ++npu_users;
+            return true;
+        }
     }
+#endif
     return false;
+}
+
+// Closes the NPU session once the last model on it is freed. It stops the NPU's thread and
+// frees the memory the models held there.
+static void close_npu(bool npu) {
+#ifdef PICKSCRIBE_NPU
+    if (!npu) return;
+    const std::lock_guard<std::mutex> guard(npu_lock);
+    if (--npu_users == 0) ggml_backend_hexagon_close();
+#else
+    (void)npu;
+#endif
 }
 
 PS_API Model *ps_load(const char *model_path) {
     whisper_context_params params = whisper_context_default_params();
-    const bool npu = has_npu();
+    const bool npu = open_npu();
     params.use_gpu = npu;
     // The NPU needs flash attention. On the CPU it was slower and lost words with short windows.
     params.flash_attn = npu;
     __android_log_print(ANDROID_LOG_INFO, "PickScribe", "whisper: running on the %s",
                         npu ? "NPU" : "CPU");
     whisper_context *ctx = whisper_init_from_file_with_params_no_state(model_path, params);
-    if (ctx == nullptr) return nullptr;
+    if (ctx == nullptr) {
+        close_npu(npu);
+        return nullptr;
+    }
     whisper_state *state = whisper_init_state(ctx);
     if (state == nullptr) {
         whisper_free(ctx);
+        close_npu(npu);
         return nullptr;
     }
     // The NPU session starts at full clocks; each transcription gets them back.
@@ -200,6 +231,7 @@ PS_API Model *ps_load(const char *model_path) {
 PS_API void ps_unload(Model *model) {
     whisper_free_state(model->state);
     whisper_free(model->ctx);
+    close_npu(model->npu);
     delete model;
 }
 
@@ -224,6 +256,8 @@ PS_API int32_t ps_transcribe(Model *model, const float *pcm, int32_t n_samples,
         return *out_text == nullptr ? 4 : 0;
     }
     const NpuBusy busy(model->npu);
+    // On the NPU, more than two CPU threads only spin: a Galaxy Z Fold 6 was as fast with two.
+    if (model->npu) threads = std::min(threads, kNpuThreads);
     whisper_context *ctx = model->ctx;
     whisper_state *state = model->state;
     int64_t before[6];

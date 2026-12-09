@@ -111,12 +111,18 @@
 +}
 --- a/ggml/include/ggml-hexagon.h
 +++ b/ggml/include/ggml-hexagon.h
-@@ -14,6 +14,9 @@
+@@ -14,6 +14,15 @@
  
  GGML_BACKEND_API ggml_backend_reg_t ggml_backend_hexagon_reg(void);
  
 +// PickScribe: full NPU clocks while busy; otherwise the NPU may slow down and sleep.
 +GGML_BACKEND_API void ggml_backend_hexagon_set_busy(bool busy);
++
++// PickScribe: opens the NPU sessions again after ggml_backend_hexagon_close. False on failure.
++GGML_BACKEND_API bool ggml_backend_hexagon_open(void);
++
++// PickScribe: closes the NPU sessions once no NPU buffer or backend is left.
++GGML_BACKEND_API void ggml_backend_hexagon_close(void);
 +
  #ifdef  __cplusplus
  }
@@ -144,7 +150,7 @@
      }
  
  }
-@@ -3142,6 +3154,24 @@
+@@ -3142,6 +3154,63 @@
      }
  }
  
@@ -162,6 +168,45 @@
 +            if (err != 0) {
 +                GGML_LOG_WARN("ggml-hex: %s power vote failed: 0x%08x\n", dev_ctx->c_name(), (unsigned) err);
 +            }
++        }
++    }
++}
++
++// PickScribe: opens the NPU sessions that ggml_backend_hexagon_close closed. False when one
++// fails to open, so the caller runs on the CPU.
++bool ggml_backend_hexagon_open(void) {
++    ggml_backend_reg_t reg = ggml_backend_hexagon_reg();
++    if (!reg || !reg->context || opt_ndev == 0) {
++        return false;
++    }
++    auto hreg = static_cast<ggml_hexagon_registry *>(reg->context);
++    for (size_t i = 0; i < opt_ndev; i++) {
++        auto dev_ctx = static_cast<ggml_backend_hexagon_device_context *>(hreg->devices[i].context);
++        if (!dev_ctx) {
++            return false;
++        }
++        try {
++            dev_ctx->session();
++        } catch (const std::exception & e) {
++            GGML_LOG_WARN("ggml-hex: %s unavailable: %s\n", dev_ctx->c_name(), e.what());
++            return false;
++        }
++    }
++    return true;
++}
++
++// PickScribe: closes the NPU sessions, which stops the NPU's thread and frees its memory.
++// Call it only when no NPU buffer or backend is left, such as after whisper_free.
++void ggml_backend_hexagon_close(void) {
++    ggml_backend_reg_t reg = ggml_backend_hexagon_reg();
++    if (!reg || !reg->context) {
++        return;
++    }
++    auto hreg = static_cast<ggml_hexagon_registry *>(reg->context);
++    for (size_t i = 0; i < opt_ndev; i++) {
++        auto dev_ctx = static_cast<ggml_backend_hexagon_device_context *>(hreg->devices[i].context);
++        if (dev_ctx) {
++            dev_ctx->sess.reset();
 +        }
 +    }
 +}
@@ -264,3 +309,14 @@
              htp_iface_stop(handle);
              return err;
          }
+@@ -1489,7 +1518,9 @@
+         uint32_t num_buffers = 0;
+         uint32_t message_length = 0;
+ 
+-        int err = dspqueue_peek(ctx->dsp_queue, &flags, &num_buffers, &message_length, 50000);
++        // PickScribe: waits up to 1 s, not 50 ms, so an idle session wakes the NPU less often.
++        // It only delays htp_iface_stop.
++        int err = dspqueue_peek(ctx->dsp_queue, &flags, &num_buffers, &message_length, 1000000);
+         if (err == 0) {
+             process_ops(ctx);
+         } else if (err == AEE_EWOULDBLOCK || err == AEE_EEXPIRED) {

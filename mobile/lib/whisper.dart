@@ -95,7 +95,8 @@ abstract interface class Transcriber {
 
   void clearAbort();
 
-  void dispose();
+  /// Frees the model. Completes when it has left memory.
+  Future<void> dispose();
 }
 
 /// A loaded Whisper model. Calls block for seconds, so each one runs on its own isolate,
@@ -180,8 +181,13 @@ class Whisper implements Transcriber {
     });
   }
 
+  /// Runs on its own isolate, because closing the NPU session waits up to a second for the
+  /// NPU's thread.
   @override
-  void dispose() {
-    _open().lookupFunction<_UnloadNative, _Unload>('ps_unload')(Pointer.fromAddress(_address));
+  Future<void> dispose() {
+    final address = _address;
+    return Isolate.run(() {
+      _open().lookupFunction<_UnloadNative, _Unload>('ps_unload')(Pointer.fromAddress(address));
+    });
   }
 }
