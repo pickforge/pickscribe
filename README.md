@@ -114,7 +114,7 @@ On Omarchy, `scripts/install` also installs a bar widget. Enable it once with `o
 
 ## Android
 
-The Android app in `mobile/` shows a bubble over the text field you type in. Tap the bubble, speak, and tap it again. A streaming model transcribes on the phone while you speak, the text so far shows beside the bubble, and the final text goes in at the cursor. Whisper models still work, without the live text. The app has no AI cleanup yet. Drag the bubble onto the X to snooze it or hide it in one app. Dropped anywhere else, it slides to the nearest side of the screen, so it never rests over the text. Password fields never show it.
+The Android app in `mobile/` shows a bubble over the text field you type in. Tap the bubble, speak, and tap it again. Whisper Large Turbo transcribes on the phone, one part at each pause while you speak, and the final text goes in at the cursor. The faster Nemotron streaming model is an option, and it shows the text so far beside the bubble. The app has no AI cleanup yet. Drag the bubble onto the X to snooze it or hide it in one app. Dropped anywhere else, it slides to the nearest side of the screen, so it never rests over the text. Password fields never show it.
 
 The app has no release yet. To try it, set up the Android SDK with the NDK, CMake 4.1.2, and [fvm](https://fvm.app), connect a phone, and run:
 
