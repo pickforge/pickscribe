@@ -38,8 +38,7 @@ const HAIRLINE_ALPHA: f64 = 0.14;
 
 type Rgb = (f64, f64, f64);
 
-/// Capsule colors. Under Omarchy they follow the current theme; elsewhere they are the
-/// Pickforge brand tokens surface-1, ember, and text.
+/// Capsule colors: the Pickforge brand tokens surface-1, ember, and text, as on the phone.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Theme {
     surface: Rgb,
@@ -60,36 +59,6 @@ impl Default for Theme {
 }
 
 impl Theme {
-    /// Read on every show, so a theme switch applies to the next dictation.
-    fn load() -> Self {
-        let path = std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_default()
-            .join(".local/state/omarchy/current/theme/colors.toml");
-        std::fs::read_to_string(path)
-            .map(|text| Self::from_omarchy(&text))
-            .unwrap_or_default()
-    }
-
-    fn from_omarchy(text: &str) -> Self {
-        let fallback = Self::default();
-        let Ok(table) = text.parse::<toml::Table>() else {
-            return fallback;
-        };
-        let color = |key: &str, default: Rgb| {
-            table
-                .get(key)
-                .and_then(toml::Value::as_str)
-                .and_then(hex)
-                .unwrap_or(default)
-        };
-        Self {
-            surface: color("background", fallback.surface),
-            accent: color("accent", fallback.accent),
-            text: color("foreground", fallback.text),
-        }
-    }
-
     fn css(&self) -> String {
         let (r, g, b) = self.text;
         format!(
@@ -101,19 +70,6 @@ impl Theme {
             b = (b * 255.0).round()
         )
     }
-}
-
-fn hex(value: &str) -> Option<Rgb> {
-    let digits = value.strip_prefix('#')?;
-    if digits.len() != 6 || !digits.is_ascii() {
-        return None;
-    }
-    let channel = |at: usize| u8::from_str_radix(&digits[at..at + 2], 16).ok();
-    Some((
-        f64::from(channel(0)?) / 255.0,
-        f64::from(channel(2)?) / 255.0,
-        f64::from(channel(4)?) / 255.0,
-    ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -157,7 +113,6 @@ struct Widgets {
     area: gtk::DrawingArea,
     label: gtk::Label,
     live: gtk::Label,
-    css: gtk::CssProvider,
     view: Rc<RefCell<View>>,
 }
 
@@ -185,7 +140,7 @@ pub fn run(events: async_channel::Receiver<UiEvent>, level: Level) {
 }
 
 fn build(app: &gtk::Application, events: async_channel::Receiver<UiEvent>, level: Level) {
-    let css = install_css();
+    install_css();
     let window = gtk::ApplicationWindow::new(app);
     window.add_css_class("pickscribe");
     window.set_default_size(WIDTH, HEIGHT);
@@ -251,7 +206,6 @@ fn build(app: &gtk::Application, events: async_channel::Receiver<UiEvent>, level
         area,
         label,
         live,
-        css,
         view,
     };
     glib::spawn_future_local(async move {
@@ -261,7 +215,7 @@ fn build(app: &gtk::Application, events: async_channel::Receiver<UiEvent>, level
     });
 }
 
-fn install_css() -> gtk::CssProvider {
+fn install_css() {
     let provider = gtk::CssProvider::new();
     provider.load_from_string(&Theme::default().css());
     if let Some(display) = gdk::Display::default() {
@@ -271,7 +225,6 @@ fn install_css() -> gtk::CssProvider {
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
     }
-    provider
 }
 
 fn tick(view: &mut View, now_us: i64, level: &Level) {
@@ -292,14 +245,6 @@ fn bar_height(rms: f32) -> f32 {
 }
 
 fn apply(widgets: &Widgets, event: UiEvent) {
-    let was_hidden = widgets.view.borrow().mode == Mode::Hidden;
-    if was_hidden && event != UiEvent::Hidden {
-        let theme = Theme::load();
-        if theme != widgets.view.borrow().theme {
-            widgets.css.load_from_string(&theme.css());
-            widgets.view.borrow_mut().theme = theme;
-        }
-    }
     if let UiEvent::Live(text) = event {
         show_text(widgets, text);
         return;
@@ -510,20 +455,6 @@ mod tests {
         assert_eq!(bar_height(0.0), 0.0);
         assert!(bar_height(0.01) < bar_height(0.05));
         assert_eq!(bar_height(5.0), 1.0);
-    }
-
-    #[test]
-    fn omarchy_colors_map_to_the_capsule() {
-        let theme = Theme::from_omarchy(
-            "accent = \"#7daea3\"\nbackground = \"#282828\"\nforeground = \"#d4be98\"\n",
-        );
-        assert_eq!(theme.accent, hex("#7daea3").unwrap());
-        assert_eq!(theme.surface, hex("#282828").unwrap());
-        assert_eq!(theme.text, hex("#d4be98").unwrap());
-        let partial = Theme::from_omarchy("accent = \"oops\"\nforeground = \"#ffffff\"");
-        assert_eq!(partial.accent, Theme::default().accent);
-        assert_eq!(partial.text, (1.0, 1.0, 1.0));
-        assert_eq!(Theme::from_omarchy("not toml ["), Theme::default());
     }
 
     #[test]
