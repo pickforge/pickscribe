@@ -18,7 +18,7 @@ Right Alt only counts when you tap it alone, so AltGr characters and Alt shortcu
 
 Esc also reaches the focused app. It does nothing in PickScribe while the capsule is thinking.
 
-On Omarchy the capsule takes its colors from the current theme. Elsewhere it uses the Pickforge colors.
+The capsule uses the Pickforge colors, as the phone does.
 
 ## Requirements
 
