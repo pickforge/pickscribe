@@ -154,6 +154,10 @@ class Updater extends ChangeNotifier {
   // Names each download's partial file, so a cancelled download never deletes the next one.
   int _downloads = 0;
 
+  // The latest download. A retry waits until a cancelled one has stopped, so two downloads
+  // never touch the folder at once.
+  Future<File>? _downloading;
+
   bool get _busy => stage == UpdateStage.downloading || stage == UpdateStage.installing;
 
   /// Runs when the screen comes to the foreground: continues an update that waited for the
@@ -238,12 +242,17 @@ class Updater extends ChangeNotifier {
     error = null;
     notifyListeners();
     try {
-      final apk = await download(release, (value) {
-        if (run == _runs && value - progress >= 0.01) {
-          progress = value;
-          notifyListeners();
-        }
-      });
+      final previous = _downloading;
+      final current = _downloading = () async {
+        if (previous != null) await previous.then((_) {}, onError: (_) {});
+        return download(release, run: run, (value) {
+          if (run == _runs && value - progress >= 0.01) {
+            progress = value;
+            notifyListeners();
+          }
+        });
+      }();
+      final apk = await current;
       if (run != _runs) return;
       stage = UpdateStage.installing;
       notifyListeners();
@@ -270,10 +279,14 @@ class Updater extends ChangeNotifier {
   /// to the installer. An APK that a cancelled install left behind is used again if it
   /// still passes the check.
   @visibleForTesting
-  Future<File> download(Release release, void Function(double progress) onProgress) async {
-    // A cancel or a newer run bumps [_runs]. This run then stops before it touches the
-    // shared folder again, even when the cancel came before its HTTP client existed.
-    final run = _runs;
+  Future<File> download(
+    Release release,
+    void Function(double progress) onProgress, {
+    int? run,
+  }) async {
+    // A cancel or a newer run bumps [_runs]. This run then stops at its next step, even when
+    // the cancel came before its HTTP client existed.
+    run ??= _runs;
     void stopIfCancelled() {
       if (run != _runs) throw const _Cancelled();
     }
