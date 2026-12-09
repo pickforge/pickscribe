@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -171,24 +172,33 @@ PS_API int32_t ps_big_cores() {
                                               [highest](long c) { return c * 10 >= highest * 7; }));
 }
 
+// Every loaded model shares one NPU session, so it stays open while any of them holds it.
+static std::mutex npu_lock;
+static int npu_users = 0;
+
 // Opens the Hexagon NPU of a Snapdragon phone. False for builds without the Hexagon SDK, for
 // other phones, and when the NPU fails to open.
 static bool open_npu() {
 #ifdef PICKSCRIBE_NPU
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
         if (strncmp(ggml_backend_dev_name(ggml_backend_dev_get(i)), "HTP", 3) == 0) {
-            return ggml_backend_hexagon_open();
+            const std::lock_guard<std::mutex> guard(npu_lock);
+            if (!ggml_backend_hexagon_open()) return false;
+            ++npu_users;
+            return true;
         }
     }
 #endif
     return false;
 }
 
-// Closes the NPU session once the model is freed. It stops the NPU's thread and frees the
-// memory the model held there.
+// Closes the NPU session once the last model on it is freed. It stops the NPU's thread and
+// frees the memory the models held there.
 static void close_npu(bool npu) {
 #ifdef PICKSCRIBE_NPU
-    if (npu) ggml_backend_hexagon_close();
+    if (!npu) return;
+    const std::lock_guard<std::mutex> guard(npu_lock);
+    if (--npu_users == 0) ggml_backend_hexagon_close();
 #else
     (void)npu;
 #endif

@@ -173,8 +173,9 @@ class Pipeline {
     final model = _suspended > 0 ? null : _currentModel();
     if (model is! StreamingModel || models.dirOf(model).path != _livePath) _freeLive();
     _freeWhisper(keep: model is WhisperModel ? models.fileOf(model).path : null);
-    _rest?.cancel();
-    _rest = Timer(restAfter, () {
+    // The rest counts from the end of the last dictation, so showing the bubble keeps no
+    // model loaded.
+    _rest ??= Timer(restAfter, () {
       _rest = null;
       if (_busy) return;
       _freeLive();
