@@ -145,19 +145,22 @@ const models = <SpeechModel>[
     speed: 1,
     accuracy: 5,
   ),
-  WhisperModel(
-    'ggml-large-v3-turbo-q8_0.bin',
-    'Large Turbo, 8-bit',
-    874188075,
-    '317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e259a1',
-    speed: 3,
-    accuracy: 5,
-  ),
+  largeTurbo,
 ];
 
-/// The model new installs download first. On a throttled phone, Whisper Large took 30 s or
-/// more for a 12 s clip, while this one keeps up with the speech.
-const SpeechModel recommendedModel = nemotron;
+/// Whisper Large Turbo, 8-bit, the most accurate model here.
+const largeTurbo = WhisperModel(
+  'ggml-large-v3-turbo-q8_0.bin',
+  'Large Turbo, 8-bit',
+  874188075,
+  '317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e259a1',
+  speed: 3,
+  accuracy: 5,
+);
+
+/// The model new installs download first. Nemotron is faster on a hot phone, but it got
+/// many technical terms, English words, and question marks wrong in real dictation.
+const SpeechModel recommendedModel = largeTurbo;
 
 SpeechModel? modelById(String? id) {
   for (final model in models) {
