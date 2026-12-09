@@ -28,13 +28,23 @@ android {
             // arm64 for phones, x86_64 for the emulator.
             abiFilters += listOf("arm64-v8a", "x86_64")
         }
+        // With Qualcomm's Hexagon SDK, Whisper also builds for the NPU of Snapdragon phones.
+        System.getenv("HEXAGON_SDK_ROOT")?.let { sdk ->
+            externalNativeBuild { cmake { arguments += "-DHEXAGON_SDK_ROOT=$sdk" } }
+        }
     }
 
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")
-            version = "3.22.1"
+            // The NPU backend needs CMake 3.22.2 or newer.
+            version = "4.1.2"
         }
+    }
+
+    packaging {
+        // The NPU reads its code from the library folder on disk, not from inside the APK.
+        jniLibs { useLegacyPackaging = true }
     }
 
     buildTypes {

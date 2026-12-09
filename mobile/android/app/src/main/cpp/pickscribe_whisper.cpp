@@ -19,11 +19,15 @@
 #include <sys/auxv.h>
 #endif
 
+#include "ggml-backend.h"
 #include "whisper.h"
+#ifdef PICKSCRIBE_NPU
+#include "ggml-hexagon.h"
+#endif
 
 #define PS_API extern "C" __attribute__((visibility("default")))
 
-// From whisper-reuse-encoding.patch: encode µs, decode µs, prompt µs, logprob fallbacks,
+// From whisper-pickscribe.patch: encode µs, decode µs, prompt µs, logprob fallbacks,
 // entropy fallbacks, and encoder runs, added up over the life of the state.
 extern "C" void whisper_pickscribe_counters(struct whisper_state *state, int64_t *out);
 
@@ -32,10 +36,34 @@ extern "C" void whisper_pickscribe_counters(struct whisper_state *state, int64_t
 struct Model {
     whisper_context *ctx;
     whisper_state *state;
+    bool npu;
     std::atomic<bool> abort{false};
 };
 
 namespace {
+
+// Full NPU clocks while busy. Between dictations the NPU may slow down and sleep, since the
+// app keeps the model loaded all day.
+void set_npu_busy(bool npu, bool busy) {
+#ifdef PICKSCRIBE_NPU
+    if (npu) ggml_backend_hexagon_set_busy(busy);
+#else
+    (void)npu;
+    (void)busy;
+#endif
+}
+
+// Holds full NPU clocks for one transcription.
+class NpuBusy {
+  public:
+    explicit NpuBusy(bool npu) : npu_(npu) { set_npu_busy(npu_, true); }
+    ~NpuBusy() { set_npu_busy(npu_, false); }
+    NpuBusy(const NpuBusy &) = delete;
+    NpuBusy &operator=(const NpuBusy &) = delete;
+
+  private:
+    bool npu_;
+};
 
 std::vector<std::string> split_codes(const char *list) {
     std::vector<std::string> codes;
@@ -140,11 +168,23 @@ PS_API int32_t ps_big_cores() {
                                               [highest](long c) { return c * 10 >= highest * 7; }));
 }
 
+// True when the Hexagon NPU of a Snapdragon phone opened. Builds without the Hexagon SDK and
+// other phones have no such device.
+static bool has_npu() {
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        if (strncmp(ggml_backend_dev_name(ggml_backend_dev_get(i)), "HTP", 3) == 0) return true;
+    }
+    return false;
+}
+
 PS_API Model *ps_load(const char *model_path) {
     whisper_context_params params = whisper_context_default_params();
-    params.use_gpu = false;
-    // Flash attention was slower on the phone's CPU and lost words with short windows.
-    params.flash_attn = false;
+    const bool npu = has_npu();
+    params.use_gpu = npu;
+    // The NPU needs flash attention. On the CPU it was slower and lost words with short windows.
+    params.flash_attn = npu;
+    __android_log_print(ANDROID_LOG_INFO, "PickScribe", "whisper: running on the %s",
+                        npu ? "NPU" : "CPU");
     whisper_context *ctx = whisper_init_from_file_with_params_no_state(model_path, params);
     if (ctx == nullptr) return nullptr;
     whisper_state *state = whisper_init_state(ctx);
@@ -152,7 +192,9 @@ PS_API Model *ps_load(const char *model_path) {
         whisper_free(ctx);
         return nullptr;
     }
-    return new Model{ctx, state};
+    // The NPU session starts at full clocks; each transcription gets them back.
+    set_npu_busy(npu, false);
+    return new Model{ctx, state, npu};
 }
 
 PS_API void ps_unload(Model *model) {
@@ -181,6 +223,7 @@ PS_API int32_t ps_transcribe(Model *model, const float *pcm, int32_t n_samples,
         *out_language = "auto";
         return *out_text == nullptr ? 4 : 0;
     }
+    const NpuBusy busy(model->npu);
     whisper_context *ctx = model->ctx;
     whisper_state *state = model->state;
     int64_t before[6];
