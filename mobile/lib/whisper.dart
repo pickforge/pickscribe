@@ -57,6 +57,41 @@ int whisperThreads(int setting, {required int bigCores, required int thermal}) {
   return max(threads, 1);
 }
 
+/// Keeps one copy of a phrase of three or more words that comes again right after itself.
+/// On a short part, Whisper can loop and write the same sentence several times, even after
+/// its fallbacks. Case and punctuation do not count when phrases are compared.
+String dropRepeats(String text) {
+  final words = text.split(RegExp(r'\s+')).where((word) => word.isNotEmpty).toList();
+  final keys = words.map(_wordKey).toList();
+  var changed = false;
+  var found = true;
+  while (found) {
+    found = false;
+    for (var length = words.length ~/ 2; length >= 3 && !found; length--) {
+      for (var start = 0; start + 2 * length <= keys.length; start++) {
+        if (_sameRun(keys, start, start + length, length)) {
+          words.removeRange(start + length, start + 2 * length);
+          keys.removeRange(start + length, start + 2 * length);
+          changed = found = true;
+          break;
+        }
+      }
+    }
+  }
+  return changed ? words.join(' ') : text;
+}
+
+final _wordEdges = RegExp(r'^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$', unicode: true);
+
+String _wordKey(String word) => word.toLowerCase().replaceAll(_wordEdges, '');
+
+bool _sameRun(List<String> keys, int a, int b, int length) {
+  for (var i = 0; i < length; i++) {
+    if (keys[a + i] != keys[b + i]) return false;
+  }
+  return true;
+}
+
 /// What `ps_transcribe` returns after an abort.
 const _cancelled = 5;
 
