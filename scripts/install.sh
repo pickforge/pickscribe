@@ -55,6 +55,7 @@ main() {
     cp "$repo/omarchy/manifest.json" "$repo/omarchy/Panel.qml" "$src/omarchy/"
   else
     [ "$(uname -sm)" = "Linux x86_64" ] || die "release builds are for x86_64 Linux; use --from-source"
+    grep -qw avx2 /proc/cpuinfo || die "release builds need a CPU with AVX2; use --from-source"
     need tar xz
     if [ -n "$version" ]; then
       base=$repo_url/releases/download/v${version#v}
