@@ -8,6 +8,9 @@ After=graphical-session.target
 ExecStart=@BIN@
 Restart=on-failure
 RestartSec=5
+# The daemon exits with 75 after it installs an update, so systemd starts the new binary.
+RestartForceExitStatus=75
+SuccessExitStatus=75
 
 [Install]
 WantedBy=graphical-session.target
