@@ -29,6 +29,9 @@ pub struct Config {
     pub history_limit: usize,
     /// Review every this many AI dictations for misheard words. 0 turns the review off.
     pub review_every: usize,
+    /// Checks GitHub for a newer release at start and every hour. The check sends no text,
+    /// audio, or settings. `PICKSCRIBE_NO_UPDATE_CHECK=1` also turns it off.
+    pub update_check: bool,
 }
 
 impl Default for Config {
@@ -43,6 +46,7 @@ impl Default for Config {
             max_recording_secs: 300,
             history_limit: 500,
             review_every: 10,
+            update_check: true,
         }
     }
 }
@@ -157,6 +161,8 @@ mod tests {
         let config = Config::parse("").unwrap();
         assert_eq!(config.languages, ["pt", "en"]);
         assert_eq!(config.cleanup_model, "claude-haiku-5-5");
+        assert!(config.update_check);
+        assert!(!Config::parse("update_check = false").unwrap().update_check);
     }
 
     #[test]

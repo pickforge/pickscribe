@@ -14,6 +14,7 @@ use crate::output;
 use crate::review;
 use crate::status::{Hub, State, Timings};
 use crate::transcribe::Transcriber;
+use crate::update;
 
 /// What the floating capsule shows. `Live` holds the end of the text heard so far while
 /// recording. It goes to the screen and nowhere else.
@@ -69,6 +70,8 @@ pub struct Controller {
     pub client: cleanup::Client,
     /// Set while a dictionary review runs in the background.
     pub reviewing: Arc<AtomicBool>,
+    /// Set by the updater once a new binary is in place.
+    pub restart: Arc<AtomicBool>,
 }
 
 impl Controller {
@@ -76,6 +79,11 @@ impl Controller {
         let limit = Duration::from_secs(self.config.max_recording_secs);
         let mut active: Option<Recording> = None;
         loop {
+            // Recording, transcription, cleanup, and paste all happen while `active` is set
+            // or inside `finish`, so this point is idle.
+            if active.is_none() && self.restart_due() {
+                update::restart_now();
+            }
             let command = match self.next_command(&commands, &mut active, limit) {
                 Ok(Some(command)) => command,
                 Ok(None) => continue,
@@ -96,8 +104,15 @@ impl Controller {
                     self.hub.finished(None, false);
                 }
                 (Command::Cancel, None) => {}
+                // Only wakes the loop, which restarts at the top once idle.
+                (Command::Restart, current) => active = current,
             }
         }
+    }
+
+    /// A review sends text to the API, so the restart waits for it too.
+    fn restart_due(&self) -> bool {
+        self.restart.load(Ordering::SeqCst) && !self.reviewing.load(Ordering::SeqCst)
     }
 
     fn next_command(
@@ -107,7 +122,15 @@ impl Controller {
         limit: Duration,
     ) -> Result<Option<Command>, mpsc::RecvError> {
         let Some(recording) = active else {
-            return commands.recv().map(Some);
+            if !self.restart.load(Ordering::SeqCst) {
+                return commands.recv().map(Some);
+            }
+            // A restart waits for a review; check again each second.
+            return match commands.recv_timeout(Duration::from_secs(1)) {
+                Ok(command) => Ok(Some(command)),
+                Err(RecvTimeoutError::Timeout) => Ok(None),
+                Err(RecvTimeoutError::Disconnected) => Err(mpsc::RecvError),
+            };
         };
         if recording.lock.locked() {
             active.take();
