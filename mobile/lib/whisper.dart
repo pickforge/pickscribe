@@ -82,15 +82,17 @@ String dropRepeats(String text) {
   return changed ? words.join(' ') : text;
 }
 
-// Punctuation and quotes around a word. A sign before a number stays.
-final _wordEdges = RegExp(r"""^[.,;:!?…"'“”‘’«»()\[\]]+|[.,;:!?…"'“”‘’«»()\[\]]+$""");
+// Punctuation and quotes around a word. A sign or a decimal point before a number stays.
+final _wordEdges = RegExp(r"""^[;:!?…"'“”‘’«»()\[\]]+|[.,;:!?…"'“”‘’«»()\[\]]+$""");
 
 String _wordKey(String word) => word.toLowerCase().replaceAll(_wordEdges, '');
 
 // The length of the shortest unit that the words from [start] repeat.
 int _period(List<String> keys, int start, int length) {
   for (var period = 1; period < length; period++) {
-    if (_sameRun(keys, start, start + period, length - period)) return period;
+    if (length % period == 0 && _sameRun(keys, start, start + period, length - period)) {
+      return period;
+    }
   }
   return length;
 }

@@ -878,6 +878,8 @@ void main() {
       dropRepeats('A temperatura é -5. A temperatura é 5.'),
       'A temperatura é -5. A temperatura é 5.',
     );
+    expect(dropRepeats('A dose é .5. A dose é 5.'), 'A dose é .5. A dose é 5.');
+    expect(dropRepeats('Vai ou vai. Vai ou vai.'), 'Vai ou vai.');
   });
 }
 
