@@ -43,6 +43,17 @@ struct Snapshot {
     /// Dictionary suggestions waiting for the user.
     suggestions: usize,
     last: Option<Timings>,
+    /// A newer release, from the hourly update check.
+    update: Option<Update>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Update {
+    pub version: String,
+    /// Why this binary cannot replace itself, such as a build from source.
+    pub blocked: Option<String>,
+    /// Installed; the daemon restarts as soon as no dictation runs.
+    pub installed: bool,
 }
 
 pub struct Hub {
@@ -68,6 +79,7 @@ impl Default for Hub {
                     dictionary_rev: 0,
                     suggestions: crate::review::pending().map_or(0, |p| p.len()),
                     last: None,
+                    update: None,
                 },
                 watchers: Vec::new(),
             }),
@@ -110,6 +122,15 @@ impl Hub {
             snapshot.suggestions = count;
             snapshot.dictionary_rev += 1;
         });
+    }
+
+    /// Returns whether the update changed.
+    pub fn set_update(&self, update: Option<Update>) -> bool {
+        if self.lock().snapshot.update == update {
+            return false;
+        }
+        self.update(|snapshot| snapshot.update = update);
+        true
     }
 
     /// Sends the current snapshot, then every later one, to `stream`.
@@ -161,6 +182,15 @@ mod tests {
         assert_eq!(value["raw"], true);
         assert_eq!(value["last"], serde_json::Value::Null);
         assert!(value["history_rev"].is_u64());
+        assert_eq!(value["update"], serde_json::Value::Null);
+        hub.set_update(Some(Update {
+            version: "9.0.0".into(),
+            blocked: None,
+            installed: false,
+        }));
+        let value: serde_json::Value = serde_json::from_str(&line(&hub.lock().snapshot)).unwrap();
+        assert_eq!(value["update"]["version"], "9.0.0");
+        assert_eq!(value["update"]["installed"], false);
     }
 
     #[test]

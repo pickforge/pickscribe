@@ -11,12 +11,14 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 
 use crate::status::Hub;
+use crate::update::Updater;
 
 /// Socket lines that are not commands for the recorder.
 const WATCH: &str = "watch";
 const HISTORY_CHANGED: &str = "history-changed";
 const DICTIONARY_CHANGED: &str = "dictionary-changed";
 const SUGGESTIONS_CHANGED: &str = "suggestions-changed";
+const UPDATE: &str = "update";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
@@ -26,6 +28,9 @@ pub enum Command {
         raw: bool,
     },
     Cancel,
+    /// Wakes the recorder after an update, so it restarts the daemon once idle. Only the
+    /// updater inside the daemon sends it; the socket never accepts it.
+    Restart,
 }
 
 impl Command {
@@ -34,6 +39,7 @@ impl Command {
             Self::Toggle { raw: false } => "toggle",
             Self::Toggle { raw: true } => "toggle-raw",
             Self::Cancel => "cancel",
+            Self::Restart => "restart",
         }
     }
 
@@ -88,6 +94,21 @@ fn notify(line: &str) {
     }
 }
 
+/// Asks the running daemon to update itself and returns its one-line answer, or `None` when
+/// no daemon runs. Waits as long as the download takes.
+pub fn request_update() -> Result<Option<String>> {
+    let Ok(mut stream) = connect() else {
+        return Ok(None);
+    };
+    writeln!(stream, "{UPDATE}")?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line)?;
+    if line.trim().is_empty() {
+        bail!("the running daemon cannot update; restart it and try again");
+    }
+    Ok(Some(line.trim().to_string()))
+}
+
 /// Prints the daemon's status snapshots as JSON lines until it stops, or only the current
 /// one with `once`.
 pub fn watch(once: bool) -> Result<()> {
@@ -106,11 +127,11 @@ pub fn watch(once: bool) -> Result<()> {
 
 /// Binds the control socket and forwards each command it receives. Fails when another
 /// daemon already owns the socket.
-pub fn listen(commands: Sender<Command>, hub: Arc<Hub>) -> Result<File> {
+pub fn listen(commands: Sender<Command>, hub: Arc<Hub>, updater: Arc<Updater>) -> Result<File> {
     let path = socket_path()?;
     let (listener, lock) = bind(&path)?;
     thread::spawn(move || {
-        serve(listener, commands, hub);
+        serve(listener, commands, hub, updater);
     });
     Ok(lock)
 }
@@ -133,7 +154,7 @@ fn bind(path: &Path) -> Result<(UnixListener, File)> {
     Ok((listener, lock))
 }
 
-fn serve(listener: UnixListener, commands: Sender<Command>, hub: Arc<Hub>) {
+fn serve(listener: UnixListener, commands: Sender<Command>, hub: Arc<Hub>, updater: Arc<Updater>) {
     for stream in listener.incoming().flatten() {
         // A client that never finishes its line must not block the others.
         let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
@@ -146,6 +167,11 @@ fn serve(listener: UnixListener, commands: Sender<Command>, hub: Arc<Hub>) {
             HISTORY_CHANGED => hub.history_changed(),
             DICTIONARY_CHANGED => hub.dictionary_changed(),
             SUGGESTIONS_CHANGED => hub.suggestions_changed(),
+            UPDATE => {
+                let updater = Arc::clone(&updater);
+                // The download takes a while; other clients keep being served.
+                thread::spawn(move || updater.serve(stream));
+            }
             other => {
                 if let Some(command) = Command::parse(other)
                     && commands.send(command).is_err()
@@ -193,5 +219,6 @@ mod tests {
             Some(Command::Toggle { raw: false })
         );
         assert_eq!(Command::parse("quit"), None);
+        assert_eq!(Command::parse(Command::Restart.as_line()), None);
     }
 }

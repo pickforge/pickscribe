@@ -14,10 +14,12 @@ mod pipeline;
 mod review;
 mod status;
 mod transcribe;
+mod update;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Instant;
@@ -31,6 +33,7 @@ use crate::dictionary::{Dictionary, Entry};
 use crate::pipeline::Controller;
 use crate::status::Hub;
 use crate::transcribe::Transcriber;
+use crate::update::Updater;
 
 #[derive(Parser)]
 #[command(
@@ -82,6 +85,8 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Install the latest release and restart the daemon when no dictation runs.
+    Update,
     /// Review the AI dictations not reviewed yet for misheard words, now.
     Review,
     /// Run a dictionary server for AI agents over MCP (stdio).
@@ -159,6 +164,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::History { action, json } => history_command(action, json),
         Cmd::Dict { action, json } => dict_command(action, json),
         Cmd::Suggestions { action, json } => suggestions_command(action, json),
+        Cmd::Update => update::command(),
         Cmd::Review => review_now(),
         Cmd::Mcp => mcp::serve(),
         Cmd::Transcribe { path, clean } => transcribe_file(&path, clean),
@@ -171,9 +177,18 @@ fn daemon() -> Result<()> {
     let config = Config::load()?;
     let hub = Arc::new(Hub::default());
     let (commands, receiver) = mpsc::channel();
-    let _instance_lock = control::listen(commands.clone(), Arc::clone(&hub))?;
+    let restart = Arc::new(AtomicBool::new(false));
+    let updater = Arc::new(Updater::new(
+        Arc::clone(&hub),
+        commands.clone(),
+        Arc::clone(&restart),
+    ));
+    let _instance_lock = control::listen(commands.clone(), Arc::clone(&hub), Arc::clone(&updater))?;
     let transcriber = Arc::new(Transcriber::load(&config)?);
     hotkey::spawn(commands);
+    if update::checks_enabled(&config) {
+        updater.spawn_checks();
+    }
     let (ui, events) = async_channel::unbounded();
     let level = audio::Level::default();
     let controller = Controller {
@@ -185,6 +200,7 @@ fn daemon() -> Result<()> {
         hub,
         client: cleanup::Client::new()?,
         reviewing: Arc::default(),
+        restart,
     };
     thread::spawn(move || controller.run(receiver));
     overlay::run(events, level);

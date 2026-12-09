@@ -41,6 +41,9 @@ Panel {
   readonly property bool offline: daemonState === "offline"
   readonly property bool rawMode: !!(snapshot && snapshot.raw)
   readonly property var last: snapshot && snapshot.last ? snapshot.last : null
+  // A newer release from the daemon's hourly check.
+  readonly property var release: daemonUp && snapshot && snapshot.update ? snapshot.update : null
+  property bool updating: false
   property var historyRev: undefined
   property var dictionaryRev: undefined
   property var suggestionCount: undefined
@@ -63,6 +66,19 @@ Panel {
   // `env` turns a missing binary into a quiet exit 127 instead of a
   // Quickshell start warning on every retry.
   function command(program, args) { return ["env", "--", program].concat(args) }
+
+  function updateText() {
+    if (!release) return ""
+    if (release.installed) return "Version " + release.version + " installed, restarting when idle"
+    if (release.blocked) return "Version " + release.version + " is available, " + release.blocked
+    return "Version " + release.version + " is available"
+  }
+
+  function startUpdate() {
+    if (updateProc.running) return
+    updating = true
+    updateProc.running = true
+  }
 
   function versionText() {
     if (!snapshot) return ""
@@ -283,6 +299,18 @@ Panel {
     }
   }
 
+  // Apart from the action queue, because the download can take a while.
+  Process {
+    id: updateProc
+    command: root.command(root.executable, ["update"])
+    stdout: StdioCollector {}
+    stderr: StdioCollector { id: updateError }
+    onExited: function(code) {
+      root.updating = false
+      if (code !== 0) root.showError(updateError.text || "pickscribe update failed")
+    }
+  }
+
   JsonReader {
     id: historyReader
     args: root.command(root.executable, ["history", "--json"])
@@ -337,7 +365,7 @@ Panel {
     text: root.offline ? root.glyphMicOff : root.glyphMic
     dimmed: root.offline
     foreground: Qt.rgba(root.iconColor.r, root.iconColor.g, root.iconColor.b, root.pulse)
-    tooltipText: "PickScribe: " + root.stateLabel()
+    tooltipText: "PickScribe: " + root.stateLabel() + (root.release ? ", update available" : "")
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.MiddleButton) root.toggleRecording()
       else if (buttonCode === Qt.LeftButton) root.toggle()
@@ -427,6 +455,29 @@ Panel {
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
             wrapMode: Text.WordWrap
+          }
+
+          Text {
+            textFormat: Text.PlainText
+            width: parent.width
+            visible: !!root.release
+            text: root.updateText()
+            color: root.release && !root.release.blocked && !root.release.installed ? root.accent : root.dim
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            wrapMode: Text.WordWrap
+          }
+
+          Button {
+            width: parent.width
+            visible: !!root.release && !root.release.blocked && !root.release.installed
+            enabled: !root.updating
+            opacity: enabled ? 1 : 0.5
+            bordered: true
+            text: root.updating ? "Updating" : "Restart to update"
+            foreground: root.accent
+            fontFamily: root.fontFamily
+            onClicked: root.startUpdate()
           }
 
           Row {
