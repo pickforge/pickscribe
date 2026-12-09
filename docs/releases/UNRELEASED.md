@@ -14,7 +14,7 @@ then reset this file.
 - A dictionary of terms and corrections (`Bitforge -> Pickforge`) in `~/.config/pickscribe/dictionary.txt`, editable with `pickscribe dict` and by AI agents through `pickscribe mcp`.
 - Recent dictations are kept in a local history, so text is not lost when no field had focus.
 - Every 10 AI dictations, PickScribe looks for misheard words and suggests corrections. You add or ignore each one in the panel; nothing changes without your yes.
-- On Omarchy, the capsule follows the theme colors, and a bar widget shows the state, history, and dictionary.
+- The capsule uses the Pickforge colors. On Omarchy, a bar widget shows the state, history, and dictionary.
 - Cleanup effort is configurable and defaults to `low`. The HTTPS connection opens while you speak.
 - Cleanup rewrites a dictated question instead of answering it. If the model answers anyway, the raw text is pasted.
 - Whisper now transcribes while you speak. The capsule shows the text heard so far, and the stop tap waits only for the last part, not for the whole recording.
