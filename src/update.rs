@@ -56,11 +56,11 @@ fn release_build() -> bool {
     option_env!("PICKSCRIBE_RELEASE") == Some("1")
 }
 
-/// Whether the daemon checks for updates: on unless `update_check = false` or
-/// `PICKSCRIBE_NO_UPDATE_CHECK` is set to anything but `0` or nothing.
+/// Whether the daemon checks for updates: only in release builds, and not when
+/// `update_check = false` or `PICKSCRIBE_NO_UPDATE_CHECK` is set to anything but `0` or nothing.
 pub fn checks_enabled(config: &Config) -> bool {
     let opted_out = std::env::var_os(NO_CHECK_VAR).is_some_and(|v| !v.is_empty() && v != "0");
-    config.update_check && !opted_out
+    release_build() && config.update_check && !opted_out
 }
 
 #[derive(Debug, Deserialize)]

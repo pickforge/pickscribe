@@ -19,6 +19,8 @@ concurrency:
 env:
   TARGET: pickscribe-x86_64-unknown-linux-gnu
   APK: pickscribe-android-arm64-v8a.apk
+  # SHA-256 of the Pickforge Android release certificate.
+  RELEASE_CERT: 02c5173292d1c492932c77c18525f6acd20a6f8ac46d5fe149904b8e9d857bb7
 
 jobs:
   version:
@@ -61,7 +63,10 @@ jobs:
       - name: Build
         env:
           PICKSCRIBE_RELEASE: '1'
-        run: cargo build --release --locked
+          # Without this, whisper.cpp builds for the runner's CPU and may crash on older ones.
+          # OFF builds for AVX2, FMA, and F16C instead.
+          GGML_NATIVE: 'OFF'
+        run: PICKSCRIBE_COMMIT=${GITHUB_SHA::7} cargo build --release --locked
 
       - name: Package
         run: |
@@ -118,13 +123,16 @@ jobs:
       - name: Build and sign
         working-directory: mobile
         env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          PICKSCRIBE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          # Only a tag gets the release key. Pull requests build with the debug key.
+          ANDROID_KEYSTORE_BASE64: ${{ github.ref_type == 'tag' && secrets.ANDROID_KEYSTORE_BASE64 || '' }}
+          PICKSCRIBE_KEYSTORE_PASSWORD: ${{ github.ref_type == 'tag' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
         run: |
-          [ -n "$ANDROID_KEYSTORE_BASE64" ] || { echo "ANDROID_KEYSTORE_BASE64 is not set"; exit 1; }
           export JAVA_HOME=$JAVA_HOME_17_X64
-          export PICKSCRIBE_KEYSTORE="$RUNNER_TEMP/pickscribe-android.p12"
-          base64 -d <<<"$ANDROID_KEYSTORE_BASE64" > "$PICKSCRIBE_KEYSTORE"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            [ -n "$ANDROID_KEYSTORE_BASE64" ] || { echo "ANDROID_KEYSTORE_BASE64 is not set"; exit 1; }
+            export PICKSCRIBE_KEYSTORE="$RUNNER_TEMP/pickscribe-android.p12"
+            (umask 077; base64 -d <<<"$ANDROID_KEYSTORE_BASE64" > "$PICKSCRIBE_KEYSTORE")
+          fi
           flutter --disable-analytics
           flutter pub get
           flutter build apk --release --target-platform android-arm64
@@ -134,7 +142,10 @@ jobs:
       - name: Check the signature and the NPU library
         run: |
           apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
-          "$apksigner" verify --print-certs "$APK" | grep -q 'CN=Pickforge' || { echo "the APK is not signed with the release key"; exit 1; }
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            "$apksigner" verify --print-certs "$APK" | grep -q "certificate SHA-256 digest: $RELEASE_CERT" \
+              || { echo "the APK is not signed with the release key"; exit 1; }
+          fi
           unzip -l "$APK" | grep -q 'lib/arm64-v8a/libggml-htp-v75.so' || { echo "the APK has no NPU library"; exit 1; }
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -165,6 +176,7 @@ jobs:
           PICKSCRIBE_UPDATE_KEY: ${{ secrets.PICKSCRIBE_UPDATE_KEY }}
         run: |
           [ -n "$PICKSCRIBE_UPDATE_KEY" ] || { echo "PICKSCRIBE_UPDATE_KEY is not set"; exit 1; }
+          sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends minisign >/dev/null
           for file in "$TARGET.tar.xz" "$APK"; do
             sha256sum "$file" > "$file.sha256"
@@ -181,7 +193,7 @@ jobs:
               out.write("\n")
           PY
           key="$RUNNER_TEMP/update.key"
-          printf '%s\n' "$PICKSCRIBE_UPDATE_KEY" > "$key"
+          (umask 077; printf '%s\n' "$PICKSCRIBE_UPDATE_KEY" > "$key")
           minisign -S -s "$key" -m update.json -t "pickscribe $VERSION"
           rm -f "$key"
           minisign -V -P RWSRmtBvYkZmFJvRqSVURXOJbeH8FGSyIULZ3mftkTt7AkFRVWVjMwDA -m update.json

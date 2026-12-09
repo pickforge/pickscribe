@@ -31,6 +31,8 @@ pub enum UiEvent {
 const MIN_SPEECH_RMS: f32 = 0.008;
 const MIN_SAMPLES: usize = SAMPLE_RATE as usize / 4;
 const NO_SPEECH: &str = "No speech heard";
+/// How long an update restart waits after a dictation, so the paste can finish.
+const RESTART_AFTER_PASTE: Duration = Duration::from_secs(10);
 
 struct Recording {
     recorder: Recorder,
@@ -78,10 +80,11 @@ impl Controller {
     pub fn run(self, commands: Receiver<Command>) {
         let limit = Duration::from_secs(self.config.max_recording_secs);
         let mut active: Option<Recording> = None;
+        let mut finished_at: Option<Instant> = None;
         loop {
             // Recording, transcription, cleanup, and paste all happen while `active` is set
             // or inside `finish`, so this point is idle.
-            if active.is_none() && self.restart_due() {
+            if active.is_none() && self.restart_due(finished_at) {
                 update::restart_now();
             }
             let command = match self.next_command(&commands, &mut active, limit) {
@@ -94,6 +97,7 @@ impl Controller {
                 (Command::Toggle { raw }, Some(mut recording)) => {
                     recording.raw = raw_at_either_tap(recording.raw, raw);
                     self.finish(recording);
+                    finished_at = Some(Instant::now());
                     // Taps made while the text was processed are stale.
                     discard_commands(&commands);
                 }
@@ -110,9 +114,12 @@ impl Controller {
         }
     }
 
-    /// A review sends text to the API, so the restart waits for it too.
-    fn restart_due(&self) -> bool {
-        self.restart.load(Ordering::SeqCst) && !self.reviewing.load(Ordering::SeqCst)
+    /// A review sends text to the API, so the restart waits for it too. The restart also
+    /// waits a little after a dictation, because it ends the `wl-copy` that serves the paste.
+    fn restart_due(&self, finished_at: Option<Instant>) -> bool {
+        self.restart.load(Ordering::SeqCst)
+            && !self.reviewing.load(Ordering::SeqCst)
+            && finished_at.is_none_or(|at| at.elapsed() >= RESTART_AFTER_PASTE)
     }
 
     fn next_command(

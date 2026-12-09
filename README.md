@@ -41,7 +41,7 @@ You also need a Vulkan driver for your GPU, such as `vulkan-radeon` for AMD.
 curl -fsSL https://pickforge.dev/pickscribe/install.sh | bash
 ```
 
-The script downloads the latest release and checks its SHA-256. It also downloads the Whisper `large-v3-turbo` model (1.6 GB, checked against its SHA-256), installs `~/.local/bin/pickscribe`, and starts it as the `pickscribe` systemd user service. Release builds are for x86_64 and link the system GTK4, gtk4-layer-shell, and Vulkan loader, so they need a current distribution such as Arch.
+The script downloads the latest release and checks its SHA-256. It also downloads the Whisper `large-v3-turbo` model (1.6 GB, checked against its SHA-256), installs `~/.local/bin/pickscribe`, and starts it as the `pickscribe` systemd user service. Release builds are for x86_64 CPUs with AVX2 (Intel since 2013, AMD since 2015) and link the system GTK4, gtk4-layer-shell, and Vulkan loader, so they need a current distribution such as Arch.
 
 To build from source instead, clone the repository and run `scripts/install.sh --from-source`. Run it again after `git pull` to update.
 

@@ -151,6 +151,9 @@ class Updater extends ChangeNotifier {
   // Counts update runs, so a cancelled run never changes the stage of the next one.
   int _runs = 0;
 
+  // Names each download's partial file, so a cancelled download never deletes the next one.
+  int _downloads = 0;
+
   bool get _busy => stage == UpdateStage.downloading || stage == UpdateStage.installing;
 
   /// Runs when the screen comes to the foreground: continues an update that waited for the
@@ -275,7 +278,7 @@ class Updater extends ChangeNotifier {
     }
     await _clear();
     await dir.create(recursive: true);
-    final part = File('${apk.path}.part');
+    final part = File('${apk.path}.${++_downloads}.part');
     final client = _client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
     try {
       final url = Uri.parse('$releases/download/v${release.version}/$apkAsset');
