@@ -184,13 +184,17 @@ class Pipeline {
   }
 
   /// Starts recording [session] and loads the model while the user speaks. [thermal] is
-  /// Android's thermal status, which lowers the Whisper thread count on a hot phone.
+  /// Android's thermal status, which lowers the Whisper thread count on a hot phone. Throws
+  /// when no model is downloaded, so the bubble stops before the user speaks.
   void begin(int session, {int thermal = 0}) {
+    final model = _currentModel();
+    if (model == null) {
+      throw PlatformException(code: 'model', message: 'Open PickScribe and download a model.');
+    }
     _rest?.cancel();
     _rest = null;
     _staged = null;
     _begins++;
-    final model = _currentModel();
     if (model is StreamingModel) {
       _recording = null;
       _beginLive(session, models.dirOf(model).path);
@@ -200,13 +204,11 @@ class Pipeline {
     final liveGone = _freeLive();
     // The recording keeps the model it began with, so a switch on the Models screen while
     // the user speaks does not cost the dictation.
-    final path = model is WhisperModel ? models.fileOf(model).path : null;
+    final path = models.fileOf(model as WhisperModel).path;
     _recording = _Recording(session, path, bigCores: _countBigCores(), thermal: thermal);
     // Not through _enqueue, so a cancel cannot let Whisper load beside the streaming model.
     _queue = _queue.then((_) => liveGone);
-    _enqueue((job) async {
-      if (path != null) await _load(path);
-    }).ignore();
+    _enqueue((job) => _load(path)).ignore();
   }
 
   /// Adds audio to [session]. With Whisper, transcribes the part before a pause, if one ended.
@@ -397,7 +399,6 @@ class Pipeline {
   void _followTail(_Recording recording) {
     final tail = recording.tail;
     if (tail != null && !recording.wordless(tail.end, recording.length)) _dropTail(recording);
-    if (recording.path == null) return;
     final start = recording.partStart;
     final since = recording.tail?.end ?? start;
     if (!recording.levels.settled(since)) return;
@@ -458,11 +459,7 @@ class Pipeline {
     bool Function()? dropped,
   }) async {
     final config = settings.settings;
-    final path = recording.path;
-    if (path == null) {
-      throw PlatformException(code: 'model', message: 'Open PickScribe and download a model.');
-    }
-    final whisper = await _load(path);
+    final whisper = await _load(recording.path);
     if (job <= _cancelledThrough) throw _cancelled();
     _running = job;
     whisper.clearAbort();
@@ -698,8 +695,8 @@ class _Recording {
 
   final int session;
 
-  /// The Whisper model file, or null when no Whisper model was ready at the start.
-  final String? path;
+  /// The Whisper model file.
+  final String path;
   final int bigCores;
 
   /// Android's thermal status, as of the last audio.

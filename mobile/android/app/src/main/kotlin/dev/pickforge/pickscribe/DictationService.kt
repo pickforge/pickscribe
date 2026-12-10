@@ -201,8 +201,9 @@ class DictationService : AccessibilityService(), Bubble.Actions {
                     if (state == State.LISTENING) main.post(streamAudio) else send?.invoke()
                 }
 
+                // Such as no model to transcribe with, which the user should learn before speaking.
                 override fun error(code: String, message: String?, details: Any?) {
-                    if (mine == session) cancel()
+                    if (mine == session) cancel(message)
                 }
 
                 override fun notImplemented() {
@@ -261,12 +262,15 @@ class DictationService : AccessibilityService(), Bubble.Actions {
         if (begun) send() else finishWhenBegun = send
     }
 
-    /** Stops a recording or drops the transcription in progress, without inserting anything. */
-    private fun cancel() {
+    /**
+     * Stops a recording or drops the transcription in progress, without inserting anything, and
+     * says [reason] or that it was cancelled.
+     */
+    private fun cancel(reason: String? = null) {
         if (state == State.IDLE) return
         stopWork()
         session++
-        say(R.string.cancelled)
+        say(reason ?: getString(R.string.cancelled))
         finish()
     }
 
