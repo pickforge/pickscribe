@@ -466,6 +466,16 @@ void main() {
     expect(model.calls.single.samples, lessThan(3 * sampleRate));
   });
 
+  test('a tap with no downloaded model is refused before the user speaks', () async {
+    await models.fileOf(whisperModel).delete();
+    expect(
+      () => pipeline.begin(8),
+      throwsA(isA<PlatformException>().having((error) => error.code, 'code', 'model')),
+    );
+    await pumpEventQueue();
+    expect(loads, 0);
+  });
+
   group('streaming', () {
     test('forwards partials with the session and returns the final text', () async {
       await useStreaming();
