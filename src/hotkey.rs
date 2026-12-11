@@ -1,7 +1,10 @@
 //! Reads Right Alt straight from the keyboards (the user must be in the `input` group), so the
 //! shortcut works the same under any compositor.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ffi::CStr;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -14,22 +17,36 @@ use crate::control::Command;
 
 const PRESS: i32 = 1;
 const RELEASE: i32 = 0;
+/// Fallback rescan interval only when Linux inotify cannot watch `/dev/input`.
 const RESCAN: Duration = Duration::from_secs(3);
+/// Coalesces a burst of inotify events when a USB or Bluetooth keyboard connects.
+const HOTPLUG_DEBOUNCE: Duration = Duration::from_millis(50);
 
 /// Turns key events into commands. Right Alt tapped alone toggles dictation with cleanup,
 /// Shift + Right Alt toggles it without cleanup, and Esc cancels. Right Alt used together with
 /// another key (an AltGr character or a shortcut) does nothing.
 #[derive(Debug, Default)]
 pub struct ChordTracker {
-    held: HashSet<(PathBuf, KeyCode)>,
-    alt_device: Option<PathBuf>,
+    held: HashSet<(PathBuf, u64, KeyCode)>,
+    alt_device: Option<(PathBuf, u64)>,
     other_key: bool,
     raw: bool,
 }
 
 impl ChordTracker {
+    #[cfg(test)]
     pub fn key(&mut self, device: &Path, code: KeyCode, value: i32) -> Option<Command> {
-        let key = (device.to_path_buf(), code);
+        self.key_gen(device, 0, code, value)
+    }
+
+    fn key_gen(
+        &mut self,
+        device: &Path,
+        generation: u64,
+        code: KeyCode,
+        value: i32,
+    ) -> Option<Command> {
+        let key = (device.to_path_buf(), generation, code);
         match value {
             PRESS => {
                 self.held.insert(key);
@@ -49,17 +66,20 @@ impl ChordTracker {
                 if self.alt_device.is_some() {
                     self.other_key = true;
                 } else {
-                    self.other_key = self
-                        .held
-                        .iter()
-                        .any(|(path, key)| !(shift(*key) || path == device && *key == code));
-                    self.raw = self.held.iter().any(|(_, key)| shift(*key));
-                    self.alt_device = Some(device.to_path_buf());
+                    self.other_key = self.held.iter().any(|(path, gen_id, key)| {
+                        !(shift(*key) || path == device && *gen_id == generation && *key == code)
+                    });
+                    self.raw = self.held.iter().any(|(_, _, key)| shift(*key));
+                    self.alt_device = Some((device.to_path_buf(), generation));
                 }
                 None
             }
             KeyCode::KEY_RIGHTALT => {
-                if self.alt_device.as_deref() != Some(device) {
+                if !self
+                    .alt_device
+                    .as_ref()
+                    .is_some_and(|(path, gen_id)| path == device && *gen_id == generation)
+                {
                     return None;
                 }
                 self.alt_device = None;
@@ -72,51 +92,301 @@ impl ChordTracker {
         }
     }
 
+    #[cfg(test)]
     fn forget(&mut self, device: &Path) {
-        self.held.retain(|(path, _)| path != device);
-        if self.alt_device.as_deref() == Some(device) {
+        self.forget_gen(device, 0);
+    }
+
+    fn forget_gen(&mut self, device: &Path, generation: u64) {
+        self.held
+            .retain(|(path, gen_id, _)| !(path == device && *gen_id == generation));
+        if self
+            .alt_device
+            .as_ref()
+            .is_some_and(|(path, gen_id)| path == device && *gen_id == generation)
+        {
+            self.alt_device = None;
+        }
+    }
+
+    fn retire_older(&mut self, device: &Path, generation: u64) {
+        self.held
+            .retain(|(path, gen_id, _)| !(path == device && *gen_id < generation));
+        if self
+            .alt_device
+            .as_ref()
+            .is_some_and(|(path, gen_id)| path == device && *gen_id < generation)
+        {
             self.alt_device = None;
         }
     }
 }
 
-/// Watches keyboards with Right Alt or Shift, including ones plugged in later.
+/// Watches keyboards with Right Alt or Shift, including ones plugged in later. Uses Linux
+/// inotify on `/dev/input` plus an eventfd waker for reader exits so idle detection costs
+/// zero timer wakeups.
 pub fn spawn(commands: Sender<Command>) {
-    let tracker = Arc::new(Mutex::new(ChordTracker::default()));
-    let watched = Arc::new(Mutex::new(HashSet::new()));
+    let watcher = InputWatcher::open();
+    let state = WatchState {
+        commands,
+        watched: Arc::new(Mutex::new(HashMap::new())),
+        tracker: Arc::new(Mutex::new(ChordTracker::default())),
+        waker: watcher.as_ref().map(InputWatcher::waker),
+    };
     thread::spawn(move || {
-        let mut skipped = HashSet::new();
+        let mut cache = ScanCache::default();
         loop {
-            let paths = event_devices();
-            // A path that disappeared can come back as a different device.
-            skipped.retain(|path| paths.contains(path));
-            for path in paths {
-                if skipped.contains(&path) || watched.lock().unwrap().contains(&path) {
-                    continue;
-                }
-                match Device::open(&path) {
-                    Ok(device) if has_right_alt(&device) => {
-                        watched.lock().unwrap().insert(path.clone());
-                        watch(
-                            device,
-                            path,
-                            commands.clone(),
-                            Arc::clone(&watched),
-                            Arc::clone(&tracker),
-                        );
-                    }
-                    Ok(_) => {
-                        skipped.insert(path);
-                    }
-                    Err(err) => {
-                        eprintln!("pickscribe: cannot read {}: {err}", path.display());
-                        skipped.insert(path);
-                    }
-                }
+            scan_devices(&state, &mut cache);
+            match &watcher {
+                Some(watcher) => match watcher.wait() {
+                    WaitEvent::Hotplug => thread::sleep(HOTPLUG_DEBOUNCE),
+                    WaitEvent::Wake => {}
+                    WaitEvent::Error => thread::sleep(RESCAN),
+                },
+                None => thread::sleep(RESCAN),
             }
-            thread::sleep(RESCAN);
         }
     });
+}
+
+type WatchedMap = HashMap<PathBuf, (u64, Option<u64>)>;
+
+#[derive(Default)]
+struct ScanCache {
+    skipped: HashMap<PathBuf, u64>,
+    next_gen: u64,
+}
+
+#[derive(Clone)]
+struct WatchState {
+    commands: Sender<Command>,
+    watched: Arc<Mutex<WatchedMap>>,
+    tracker: Arc<Mutex<ChordTracker>>,
+    waker: Option<Waker>,
+}
+
+enum OpenOutcome<D> {
+    Watch(D),
+    Skip,
+    Retry,
+}
+
+fn scan_devices(state: &WatchState, cache: &mut ScanCache) {
+    let retry_denied = state.waker.is_some();
+    let paths = event_devices();
+    scan_paths(
+        &paths,
+        &state.watched,
+        &state.tracker,
+        cache,
+        |path| match Device::open(path) {
+            Ok(device) if has_right_alt(&device) => OpenOutcome::Watch(device),
+            Ok(_) => OpenOutcome::Skip,
+            Err(err) => {
+                eprintln!("pickscribe: cannot read {}: {err}", path.display());
+                // With inotify, udev may grant group access right after creation (IN_ATTRIB),
+                // so retry denied paths on the next real /dev/input change.
+                if retry_denied && err.kind() == std::io::ErrorKind::PermissionDenied {
+                    OpenOutcome::Retry
+                } else {
+                    OpenOutcome::Skip
+                }
+            }
+        },
+        |device, path, generation| {
+            watch(device, path, generation, state.clone());
+        },
+    );
+}
+
+fn scan_paths<D>(
+    paths: &[PathBuf],
+    watched: &Arc<Mutex<WatchedMap>>,
+    tracker: &Arc<Mutex<ChordTracker>>,
+    cache: &mut ScanCache,
+    mut open: impl FnMut(&Path) -> OpenOutcome<D>,
+    mut start: impl FnMut(D, PathBuf, u64),
+) {
+    // A path that disappeared or got a new inode can be a different device.
+    cache
+        .skipped
+        .retain(|path, _| paths.iter().any(|p| p == path));
+    for path in paths {
+        let ino = path_ino(path);
+        if ino.is_some() && cache.skipped.get(path) == ino.as_ref() {
+            continue;
+        }
+        if is_watched_same(watched, path, ino) {
+            continue;
+        }
+        match open(path) {
+            OpenOutcome::Watch(device) => {
+                cache.next_gen += 1;
+                let generation = cache.next_gen;
+                {
+                    let mut map = watched.lock().unwrap();
+                    map.insert(path.clone(), (generation, ino));
+                    tracker.lock().unwrap().retire_older(path, generation);
+                }
+                cache.skipped.remove(path);
+                start(device, path.clone(), generation);
+            }
+            OpenOutcome::Skip => {
+                if let Some(ino) = ino {
+                    cache.skipped.insert(path.clone(), ino);
+                }
+            }
+            OpenOutcome::Retry => {}
+        }
+    }
+}
+
+fn path_ino(path: &Path) -> Option<u64> {
+    std::fs::metadata(path).ok().map(|meta| meta.ino())
+}
+
+fn is_watched_same(watched: &Arc<Mutex<WatchedMap>>, path: &Path, ino: Option<u64>) -> bool {
+    match watched.lock().unwrap().get(path) {
+        Some((_, watched_ino)) => match (watched_ino, ino) {
+            // A replacement device reusing the same path gets a new inode: re-open it now
+            // instead of waiting for the old reader to exit.
+            (Some(old), Some(new)) => *old == new,
+            _ => true,
+        },
+        None => false,
+    }
+}
+
+#[derive(Clone)]
+struct Waker {
+    fd: Arc<OwnedFd>,
+}
+
+impl Waker {
+    fn new() -> Option<Self> {
+        // SAFETY: standard Linux syscall returning a fresh non-blocking eventfd or -1.
+        let raw = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if raw < 0 {
+            return None;
+        }
+        // SAFETY: `raw` is a newly opened fd owned exclusively here.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        Some(Self { fd: Arc::new(fd) })
+    }
+
+    fn wake(&self) {
+        let val: u64 = 1;
+        // SAFETY: writing an 8-byte u64 to an open non-blocking eventfd.
+        let _ = unsafe {
+            libc::write(
+                self.fd.as_raw_fd(),
+                (&raw const val).cast(),
+                std::mem::size_of::<u64>(),
+            )
+        };
+    }
+
+    fn drain(&self) {
+        let mut buf = 0u64;
+        // SAFETY: draining an 8-byte u64 from an open non-blocking eventfd.
+        let _ = unsafe {
+            libc::read(
+                self.fd.as_raw_fd(),
+                (&raw mut buf).cast(),
+                std::mem::size_of::<u64>(),
+            )
+        };
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WaitEvent {
+    Hotplug,
+    Wake,
+    Error,
+}
+
+/// Blocks on `/dev/input` hotplug changes via Linux inotify and reader-exit wakes via eventfd
+/// with zero idle CPU wakeups.
+struct InputWatcher {
+    inotify: OwnedFd,
+    waker: Waker,
+}
+
+impl InputWatcher {
+    fn open() -> Option<Self> {
+        Self::open_dir(c"/dev/input")
+    }
+
+    fn open_dir(dir: &CStr) -> Option<Self> {
+        let waker = Waker::new()?;
+        // SAFETY: standard Linux syscall returning a fresh non-blocking inotify fd or -1.
+        let raw = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if raw < 0 {
+            return None;
+        }
+        // SAFETY: `raw` is a valid, newly opened file descriptor owned exclusively here.
+        let inotify = unsafe { OwnedFd::from_raw_fd(raw) };
+        let mask = libc::IN_CREATE | libc::IN_ATTRIB | libc::IN_MOVED_TO | libc::IN_DELETE;
+        // SAFETY: `dir` is a valid NUL-terminated string and `inotify` is open.
+        let watch = unsafe { libc::inotify_add_watch(inotify.as_raw_fd(), dir.as_ptr(), mask) };
+        (watch >= 0).then_some(Self { inotify, waker })
+    }
+
+    fn waker(&self) -> Waker {
+        self.waker.clone()
+    }
+
+    fn wait(&self) -> WaitEvent {
+        let mut fds = [
+            libc::pollfd {
+                fd: self.inotify.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: self.waker.fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        loop {
+            // SAFETY: `fds` points to 2 valid `pollfd` structs with open fds.
+            let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+            if n < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return WaitEvent::Error;
+            }
+            let hotplug = (fds[0].revents & libc::POLLIN) != 0;
+            let woken = (fds[1].revents & libc::POLLIN) != 0;
+            if hotplug {
+                drain_fd(&self.inotify);
+            }
+            if woken {
+                self.waker.drain();
+            }
+            if hotplug {
+                return WaitEvent::Hotplug;
+            }
+            if woken {
+                return WaitEvent::Wake;
+            }
+            return WaitEvent::Error;
+        }
+    }
+}
+
+fn drain_fd(fd: &OwnedFd) {
+    let mut buf = [0u8; 4096];
+    loop {
+        // SAFETY: reads into valid stack buffer from an open non-blocking fd.
+        let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n <= 0 {
+            break;
+        }
+    }
 }
 
 fn event_devices() -> Vec<PathBuf> {
@@ -141,34 +411,89 @@ fn has_right_alt(device: &Device) -> bool {
     })
 }
 
-fn watch(
-    mut device: Device,
-    path: PathBuf,
-    commands: Sender<Command>,
-    watched: Arc<Mutex<HashSet<PathBuf>>>,
-    tracker: Arc<Mutex<ChordTracker>>,
-) {
+fn watch(mut device: Device, path: PathBuf, generation: u64, state: WatchState) {
     thread::spawn(move || {
         if let Ok(keys) = device.get_key_state() {
-            let mut tracker = tracker.lock().unwrap();
-            for key in keys.iter() {
-                tracker.held.insert((path.clone(), key));
+            let map = state.watched.lock().unwrap();
+            if is_current(&map, &path, generation) {
+                let mut tracker = state.tracker.lock().unwrap();
+                for key in keys.iter() {
+                    tracker.held.insert((path.clone(), generation, key));
+                }
             }
         }
         while let Ok(events) = device.fetch_events() {
             for event in events {
                 if let EventSummary::Key(_, code, value) = event.destructure()
-                    && let Some(command) = tracker.lock().unwrap().key(&path, code, value)
-                    && commands.send(command).is_err()
+                    && let Some(command) = handle_key_event(
+                        &state.watched,
+                        &state.tracker,
+                        &path,
+                        generation,
+                        code,
+                        value,
+                    )
+                    && state.commands.send(command).is_err()
                 {
                     return;
                 }
             }
         }
-        // The keyboard went away; forget it so a replug is picked up by the next scan.
-        tracker.lock().unwrap().forget(&path);
-        watched.lock().unwrap().remove(&path);
+        finish_reader(
+            &path,
+            generation,
+            &state.watched,
+            &state.tracker,
+            state.waker.as_ref(),
+        );
     });
+}
+
+fn is_current(watched: &WatchedMap, path: &Path, generation: u64) -> bool {
+    watched
+        .get(path)
+        .is_some_and(|(current, _)| *current == generation)
+}
+
+fn handle_key_event(
+    watched: &Arc<Mutex<WatchedMap>>,
+    tracker: &Arc<Mutex<ChordTracker>>,
+    path: &Path,
+    generation: u64,
+    code: KeyCode,
+    value: i32,
+) -> Option<Command> {
+    let map = watched.lock().unwrap();
+    if !is_current(&map, path, generation) {
+        return None;
+    }
+    tracker
+        .lock()
+        .unwrap()
+        .key_gen(path, generation, code, value)
+}
+
+fn finish_reader(
+    path: &Path,
+    generation: u64,
+    watched: &Arc<Mutex<WatchedMap>>,
+    tracker: &Arc<Mutex<ChordTracker>>,
+    waker: Option<&Waker>,
+) {
+    // Only clear the path if a replacement reader has not already taken ownership of it,
+    // while always forgetting this reader's own generation in the tracker.
+    let removed = {
+        let mut map = watched.lock().unwrap();
+        let owned = is_current(&map, path, generation);
+        if owned {
+            map.remove(path);
+        }
+        tracker.lock().unwrap().forget_gen(path, generation);
+        owned
+    };
+    if removed && let Some(waker) = waker {
+        waker.wake();
+    }
 }
 
 #[cfg(test)]
@@ -295,6 +620,160 @@ mod tests {
         assert_eq!(
             run(&[(KeyCode::KEY_ESC, PRESS), (KeyCode::KEY_ESC, RELEASE)]),
             [Command::Cancel]
+        );
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "pickscribe-hotkey-{tag}-{}-{id}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn reader_exit_wakes_scanner_and_reattaches_reused_path() {
+        let dir = TempDir::new("wake");
+        let dir_cstr = std::ffi::CString::new(dir.path().to_str().unwrap()).unwrap();
+        let watcher = InputWatcher::open_dir(&dir_cstr).unwrap();
+        let waker = watcher.waker();
+        let path = dir.path().join("event0");
+        std::fs::write(&path, b"").unwrap();
+        let ino = path_ino(&path);
+
+        // Drain the hotplug event from creating `event0`, simulating a reconnect event
+        // arriving before the old reader has exited.
+        assert_eq!(watcher.wait(), WaitEvent::Hotplug);
+
+        let watched = Arc::new(Mutex::new(WatchedMap::from([(path.clone(), (1, ino))])));
+        let tracker = Arc::new(Mutex::new(ChordTracker::default()));
+        let mut cache = ScanCache {
+            skipped: HashMap::new(),
+            next_gen: 1,
+        };
+        let mut opened = Vec::new();
+
+        // While the old reader still owns `path` with the same inode, scan skips it.
+        scan_paths(
+            std::slice::from_ref(&path),
+            &watched,
+            &tracker,
+            &mut cache,
+            |_| OpenOutcome::Watch(()),
+            |(), p, generation| opened.push((p, generation)),
+        );
+        assert!(opened.is_empty());
+
+        // Block on the watcher in another thread, then exit the old reader with no fs event.
+        let handle = thread::spawn(move || watcher.wait());
+        thread::sleep(Duration::from_millis(20));
+        finish_reader(&path, 1, &watched, &tracker, Some(&waker));
+        assert_eq!(handle.join().unwrap(), WaitEvent::Wake);
+
+        // Next scan attaches the device without needing another filesystem event.
+        scan_paths(
+            std::slice::from_ref(&path),
+            &watched,
+            &tracker,
+            &mut cache,
+            |_| OpenOutcome::Watch(()),
+            |(), p, generation| opened.push((p, generation)),
+        );
+        assert_eq!(opened, vec![(path, 2)]);
+    }
+
+    #[test]
+    fn replacement_inode_is_reopened_immediately_and_old_reader_cannot_clobber_it() {
+        let dir = TempDir::new("replace");
+        let path = dir.path().join("event1");
+        std::fs::write(&path, b"old").unwrap();
+        let old_ino = path_ino(&path);
+
+        // Unlink and recreate while keeping a separate file alive so the inode changes.
+        let hold = dir.path().join("hold");
+        std::fs::hard_link(&path, &hold).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"new").unwrap();
+        assert_ne!(path_ino(&path), old_ino);
+
+        let watched = Arc::new(Mutex::new(WatchedMap::from([(path.clone(), (1, old_ino))])));
+        let tracker = Arc::new(Mutex::new(ChordTracker::default()));
+        // Old reader (generation 1) disconnects while Left Ctrl is held.
+        assert_eq!(
+            handle_key_event(&watched, &tracker, &path, 1, KeyCode::KEY_LEFTCTRL, PRESS),
+            None
+        );
+
+        let mut cache = ScanCache {
+            skipped: HashMap::new(),
+            next_gen: 1,
+        };
+        let mut opened = Vec::new();
+
+        // New inode on the same path is opened immediately even before reader 1 exits,
+        // retiring generation 1's stale Ctrl key.
+        scan_paths(
+            std::slice::from_ref(&path),
+            &watched,
+            &tracker,
+            &mut cache,
+            |_| OpenOutcome::Watch(()),
+            |(), p, generation| opened.push((p, generation)),
+        );
+        assert_eq!(opened, vec![(path.clone(), 2)]);
+
+        // A stale late event from generation 1 is rejected.
+        assert_eq!(
+            handle_key_event(&watched, &tracker, &path, 1, KeyCode::KEY_LEFTCTRL, PRESS),
+            None
+        );
+
+        // Before old reader 1 even exits, a normal Right Alt tap on generation 2 succeeds
+        // (proving generation 1's stale Ctrl was retired and late gen-1 presses rejected).
+        assert_eq!(
+            handle_key_event(&watched, &tracker, &path, 2, KeyCode::KEY_RIGHTALT, PRESS),
+            None
+        );
+        assert_eq!(
+            handle_key_event(&watched, &tracker, &path, 2, KeyCode::KEY_RIGHTALT, RELEASE),
+            Some(Command::Toggle { raw: false })
+        );
+
+        // Hold Shift on generation 2, then let old reader 1 exit: it must not remove
+        // generation 2 from `watched` or drop generation 2's held Shift modifier.
+        assert_eq!(
+            handle_key_event(&watched, &tracker, &path, 2, KeyCode::KEY_LEFTSHIFT, PRESS),
+            None
+        );
+        finish_reader(&path, 1, &watched, &tracker, None);
+        assert_eq!(watched.lock().unwrap().get(&path).map(|(g, _)| *g), Some(2));
+
+        // With Shift still held on generation 2 after old-reader cleanup, Right Alt is raw.
+        assert_eq!(
+            handle_key_event(&watched, &tracker, &path, 2, KeyCode::KEY_RIGHTALT, PRESS),
+            None
+        );
+        assert_eq!(
+            handle_key_event(&watched, &tracker, &path, 2, KeyCode::KEY_RIGHTALT, RELEASE),
+            Some(Command::Toggle { raw: true })
         );
     }
 }

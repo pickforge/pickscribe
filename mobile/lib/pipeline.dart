@@ -84,6 +84,9 @@ class Pipeline {
       case 'warm':
         warm();
         return null;
+      case 'rest':
+        restNow();
+        return null;
       case 'begin':
         begin(args!['session'] as int, thermal: args['thermal'] as int? ?? 0);
         return null;
@@ -122,7 +125,10 @@ class Pipeline {
     }
     _tidy();
     final model = _currentModel();
-    if (model is StreamingModel) _liveAt(models.dirOf(model).path).ignore();
+    if (model is StreamingModel) {
+      _liveAt(models.dirOf(model).path).ignore();
+      _scheduleRest();
+    }
   }
 
   /// Runs [work] with no model loaded, for a screen that loads its own copies: two copies of
@@ -164,6 +170,16 @@ class Pipeline {
 
   bool get _busy => _recording != null || _dictation != null;
 
+  /// Immediately frees any loaded models when no dictation is running, such as when the
+  /// screen turns off or Android reports memory pressure.
+  void restNow() {
+    if (_busy) return;
+    _rest?.cancel();
+    _rest = null;
+    _freeLive();
+    _freeWhisper();
+  }
+
   // Frees every loaded model that the next dictation will not use: all of them while a
   // screen runs its own copies.
   void _tidy() {
@@ -173,8 +189,17 @@ class Pipeline {
     final model = _suspended > 0 ? null : _currentModel();
     if (model is! StreamingModel || models.dirOf(model).path != _livePath) _freeLive();
     _freeWhisper(keep: model is WhisperModel ? models.fileOf(model).path : null);
-    // The rest counts from the end of the last dictation, so showing the bubble keeps no
-    // model loaded.
+    if (_model == null && _live == null) {
+      _rest?.cancel();
+      _rest = null;
+      return;
+    }
+    _scheduleRest();
+  }
+
+  void _scheduleRest() {
+    // The rest counts from the end of the last dictation or warm-up, so showing the bubble
+    // again does not keep postponing unload forever.
     _rest ??= Timer(restAfter, () {
       _rest = null;
       if (_busy) return;
@@ -264,6 +289,10 @@ class Pipeline {
     _recording = null;
     recording.thermal = thermal ?? recording.thermal;
     recording.add(pcm, last: true);
+    if (recording.parts.isEmpty && recording.peakWindowRms() < _minSpeechRms) {
+      _dropTail(recording);
+      return {'text': ''};
+    }
     final clock = Stopwatch()..start();
     // Parts may wait behind a slow one, so the audio left is still cut into parts.
     for (
@@ -362,9 +391,14 @@ class Pipeline {
     _dropTail(recording);
     final levels = recording.levels;
     final (from, to) = levels.speech(start, end) ?? (start, start);
-    if (levels.spoken(from, to) < _minSpoken) {
+    final spoken = levels.spoken(from, to);
+    if (spoken < _minSpoken) {
       if (!last || recording.parts.isNotEmpty || end <= start) return;
-      _queuePart(recording, (job) => _hear(job, recording, start, end));
+      if (spoken > 0) {
+        _queuePart(recording, (job) => _hear(job, recording, from, to));
+      } else if (!levels.hasFloor) {
+        _queuePart(recording, (job) => _hear(job, recording, start, end));
+      }
       return;
     }
     _queuePart(recording, (job) => _hear(job, recording, from, to));
@@ -518,6 +552,10 @@ class Pipeline {
       _model = null;
       _loadedPath = null;
       await model?.dispose();
+      if (_model == null && _live == null) {
+        _rest?.cancel();
+        _rest = null;
+      }
     });
   }
 
@@ -589,12 +627,23 @@ class Pipeline {
 
   /// Shows the end of [heard] beside the bubble of [session].
   void _caption(int session, String heard) {
-    // The caption shows the spellings that the field will get.
-    final text = dictionary.dictionary.apply(heard);
+    // Slice before applying dictionary rules so long transcripts stay O(1), keeping extra
+    // leading slack on a word boundary so replacements near the 200-char window stay intact.
+    final tail = _captionSlice(heard);
+    final text = dictionary.dictionary.apply(tail);
     pipelineChannel.invokeMethod('partial', {
       'session': session,
       'text': text.substring(max(0, text.length - 200)),
     }).ignore();
+  }
+
+  static String _captionSlice(String heard) {
+    const window = 260;
+    if (heard.length <= window) return heard;
+    var start = heard.length - window;
+    final space = heard.indexOf(' ', start);
+    if (space >= 0 && heard.length - space - 1 >= 200) start = space + 1;
+    return heard.substring(start);
   }
 
   Future<Map<String, Object>> _finishLive(
@@ -643,6 +692,9 @@ class Pipeline {
       await old?.dispose();
       _model = await _loadModel(path);
       _loadedPath = path;
+      // A dictation cancelled while the first load was in flight ran `_tidy()` while `_model`
+      // was still null; arm the idle unload timer now if we are idle.
+      if (!_busy) _scheduleRest();
     }
     return _model!;
   }
@@ -741,6 +793,23 @@ class _Recording {
   }
 
   Float32List copy(int start, int end) => Float32List.sublistView(_audio, start, end).sublist(0);
+
+  /// Loudest 100 ms window RMS, matching desktop `peak_window_rms`, to skip silent recordings.
+  double peakWindowRms() {
+    const window = sampleRate ~/ 10;
+    var peak = 0.0;
+    for (var start = 0; start < length; start += window) {
+      final end = min(start + window, length);
+      var sum = 0.0;
+      for (var i = start; i < end; i++) {
+        final s = _audio[i];
+        sum += s * s;
+      }
+      final value = sqrt(sum / (end - start));
+      if (value > peak) peak = value;
+    }
+    return peak;
+  }
 }
 
 /// Audio from [start] to [end], transcribed while the user is quiet. It is right only while
@@ -761,3 +830,6 @@ class _Tail {
 
 // 120 ms of speech: less is a click or a breath.
 const _minSpoken = 4 * SpeechLevels.frame;
+
+// Recordings quieter than this hold no speech; Whisper would invent text for them.
+const _minSpeechRms = 0.008;

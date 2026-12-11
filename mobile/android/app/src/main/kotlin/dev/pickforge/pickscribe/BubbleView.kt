@@ -72,15 +72,20 @@ class BubbleView(context: Context) : View(context) {
             if (mode == Mode.IDLE) return
             val now = SystemClock.uptimeMillis()
             phase = ((now - start) % PERIOD_MS) / PERIOD_MS.toFloat()
+            var needsDraw = true
             if (mode == Mode.LISTENING) {
+                val prevLoud = loud
                 val target = loudness(levelSource())
                 // Rises fast and falls slowly, so the bars follow syllables without flicker.
                 val rate = if (target > loud) 0.5f else 0.15f
                 val frames = (now - last).coerceIn(1, PERIOD_MS) / BASE_FRAME_MS
                 loud += (target - loud) * (1f - (1f - rate).pow(frames))
+                if (loud < 0.001f) loud = 0f
+                // When the user is silent and the bars have settled to rest, skip redraws.
+                needsDraw = loud > 0f || prevLoud > 0f
             }
             last = now
-            invalidate()
+            if (needsDraw) invalidate()
             postOnAnimationDelayed(this, FRAME_MS)
         }
     }

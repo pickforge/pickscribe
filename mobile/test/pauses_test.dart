@@ -108,4 +108,12 @@ void main() {
     expect(levels.threshold, isNull);
     expect(levels.speech(0, audio.length), (0, audio.length));
   });
+
+  test('a short real word after a pause is kept', () {
+    // 90 ms monosyllabic word ("no") after >1 s pause must not be trimmed.
+    final audio = recording([(2.4, true), (1.02, false), (0.09, true), (0.3, false)]);
+    final levels = measure(audio);
+    final (_, to) = levels.speech(0, audio.length)!;
+    expect(to / rate, greaterThanOrEqualTo(3.50));
+  });
 }

@@ -30,6 +30,16 @@
 
 // The CPU threads that work beside the NPU.
 constexpr int32_t kNpuThreads = 2;
+// Segments Whisper marks as non-speech at or above this probability are dropped.
+constexpr float kNoSpeechDrop = 0.80f;
+// Very short clips (<= 1 s, such as trailing noise bursts or breaths) whose average token
+// probability is below this threshold are hallucinations rather than real words.
+constexpr int32_t kShortClipMaxSamples = WHISPER_SAMPLE_RATE;
+constexpr float kShortClipMinAvgProb = 0.65f;
+// Short clips (<= 1.5 s) emitting physically impossible character rates (> 35 chars/s + 18)
+// below this confidence are prompt-echo hallucinations rather than spoken speech.
+constexpr int32_t kEchoClipMaxSamples = WHISPER_SAMPLE_RATE * 3 / 2;
+constexpr float kEchoClipMinAvgProb = 0.80f;
 
 // From whisper-pickscribe.patch: encode µs, decode µs, prompt µs, logprob fallbacks,
 // entropy fallbacks, and encoder runs, added up over the life of the state.
@@ -90,6 +100,13 @@ std::vector<std::string> split_codes(const char *list) {
 int32_t window_for(whisper_context *ctx, int32_t n_samples) {
     const int32_t steps = n_samples / (2 * WHISPER_HOP_LENGTH) + 150;
     return std::min(std::max(steps, 350), whisper_n_audio_ctx(ctx));
+}
+
+// Caps decoded tokens proportionally to clip length so short silent or noisy tails cannot
+// spiral into long hallucinated paragraphs.
+int32_t max_tokens_for(int32_t n_samples) {
+    const int32_t seconds_ceil = (n_samples + WHISPER_SAMPLE_RATE - 1) / WHISPER_SAMPLE_RATE;
+    return std::min(std::max(seconds_ceil * 16 + 24, 48), 256);
 }
 
 // whisper_full sets the audio window only after its own language detection, and the API has
@@ -281,8 +298,11 @@ PS_API int32_t ps_transcribe(Model *model, const float *pcm, int32_t n_samples,
     params.initial_prompt = (prompt != nullptr && *prompt != '\0') ? prompt : nullptr;
     params.n_threads = threads;
     params.audio_ctx = window;
+    params.max_tokens = max_tokens_for(n_samples);
     params.no_context = true;
-    params.no_timestamps = true;
+    // Keep timestamps enabled internally (without printing them) so whisper.cpp computes real
+    // no_speech_prob values and grounds decoding to the clip duration.
+    params.no_timestamps = false;
     params.suppress_blank = true;
     params.suppress_nst = true;
     params.print_special = false;
@@ -311,8 +331,36 @@ PS_API int32_t ps_transcribe(Model *model, const float *pcm, int32_t n_samples,
                         (long long)(after[4] - before[4]));
     std::string text;
     const int segments = whisper_full_n_segments_from_state(state);
+    const whisper_token eot = whisper_token_eot(ctx);
     for (int i = 0; i < segments; ++i) {
-        text += whisper_full_get_segment_text_from_state(state, i);
+        if (whisper_full_get_segment_no_speech_prob_from_state(state, i) >= kNoSpeechDrop) {
+            continue;
+        }
+        const char *seg_text = whisper_full_get_segment_text_from_state(state, i);
+        if (n_samples <= kEchoClipMaxSamples) {
+            const int n_tokens = whisper_full_n_tokens_from_state(state, i);
+            float sum = 0.0f;
+            int count = 0;
+            for (int t = 0; t < n_tokens; ++t) {
+                const whisper_token_data data = whisper_full_get_token_data_from_state(state, i, t);
+                if (data.id < eot) {
+                    sum += data.p;
+                    ++count;
+                }
+            }
+            if (count > 0) {
+                const float avg = sum / static_cast<float>(count);
+                if (n_samples <= kShortClipMaxSamples && avg < kShortClipMinAvgProb) {
+                    continue;
+                }
+                const size_t max_chars =
+                    static_cast<size_t>(static_cast<float>(n_samples) / WHISPER_SAMPLE_RATE * 35.0f + 18.0f);
+                if (seg_text != nullptr && std::strlen(seg_text) > max_chars && avg < kEchoClipMinAvgProb) {
+                    continue;
+                }
+            }
+        }
+        if (seg_text != nullptr) text += seg_text;
     }
     *out_text = copy_string(text);
     *out_language = language;

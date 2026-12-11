@@ -34,6 +34,9 @@ class SpeechLevels {
   // The same levels in rising order, for the quiet and the loud level of the recording.
   final _sorted = <double>[];
 
+  // Scratch buffer reused on each frame so `_push` does not allocate a new list 33 times/s.
+  final _recent = <double>[];
+
   // The quiet level of the last two seconds.
   double _recentQuiet = 0;
 
@@ -76,9 +79,14 @@ class SpeechLevels {
     _sorted.insert(at, level);
     _levels.add(level);
     final length = _levels.length;
-    final recent = _levels.sublist(max(0, length - _recentFrames))..sort();
-    _recentQuiet = recent[recent.length ~/ 10];
-    if (recent.length >= 33) _loudest = max(_loudest, recent[recent.length * 9 ~/ 10]);
+    final from = max(0, length - _recentFrames);
+    _recent.clear();
+    for (var i = from; i < length; i++) {
+      _recent.add(_levels[i]);
+    }
+    _recent.sort();
+    _recentQuiet = _recent[_recent.length ~/ 10];
+    if (_recent.length >= 33) _loudest = max(_loudest, _recent[_recent.length * 9 ~/ 10]);
     final threshold = this.threshold;
     if (length >= _pauseFrames && threshold != null) {
       final quiet = _levels.skip(length - _pauseFrames).every((level) => level < threshold);
@@ -104,6 +112,9 @@ class SpeechLevels {
   /// are too close to tell apart, as in loud noise or a recording with no pause. A quiet
   /// recording with no contrast is all silence so far.
   double? get threshold => _aboveQuiet(12);
+
+  /// Whether a silence floor has been established for this recording.
+  bool get hasFloor => _floor != null;
 
   // The loudness below which audio is left out of what Whisper hears. It is lower than
   // [threshold], so a soft last phrase is kept even over a noisy room: a cut in the wrong
@@ -132,11 +143,17 @@ class SpeechLevels {
     final limit = min(length, first + maxPart ~/ frame);
     // A pause counts when all of it comes after the shortest part.
     final earliest = first + minPart ~/ frame + _pauseFrames - 1;
-    for (final (end, cut) in _pauses) {
-      if (end < earliest) continue;
-      if (end < limit) return cut * frame;
-      break;
+    var low = 0;
+    var high = _pauses.length;
+    while (low < high) {
+      final middle = (low + high) ~/ 2;
+      if (_pauses[middle].$1 < earliest) {
+        low = middle + 1;
+      } else {
+        high = middle;
+      }
     }
+    if (low < _pauses.length && _pauses[low].$1 < limit) return _pauses[low].$2 * frame;
     if ((length - first) * frame < maxPart) return null;
     return _quietest(first + minPart ~/ frame, limit) * frame;
   }

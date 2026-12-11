@@ -29,6 +29,8 @@ pub struct Config {
     pub history_limit: usize,
     /// Review every this many AI dictations for misheard words. 0 turns the review off.
     pub review_every: usize,
+    /// Unload the Whisper model from GPU/RAM after this many idle seconds. 0 keeps it loaded.
+    pub idle_unload_secs: u64,
     /// Checks GitHub for a newer release at start and every hour. The check sends no text,
     /// audio, or settings. `PICKSCRIBE_NO_UPDATE_CHECK=1` also turns it off.
     pub update_check: bool,
@@ -46,6 +48,7 @@ impl Default for Config {
             max_recording_secs: 300,
             history_limit: 500,
             review_every: 10,
+            idle_unload_secs: 300,
             update_check: true,
         }
     }

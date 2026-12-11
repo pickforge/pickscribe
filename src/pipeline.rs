@@ -79,31 +79,57 @@ pub struct Controller {
 impl Controller {
     pub fn run(self, commands: Receiver<Command>) {
         let limit = Duration::from_secs(self.config.max_recording_secs);
+        let idle_unload = (self.config.idle_unload_secs > 0)
+            .then(|| Duration::from_secs(self.config.idle_unload_secs));
         let mut active: Option<Recording> = None;
         let mut finished_at: Option<Instant> = None;
+        let mut last_activity = Instant::now();
+        let mut model_loaded = true;
         loop {
             // Recording, transcription, cleanup, and paste all happen while `active` is set
             // or inside `finish`, so this point is idle.
             if active.is_none() && self.restart_due(finished_at) {
                 update::restart_now();
             }
-            let command = match self.next_command(&commands, &mut active, limit) {
+            if active.is_none()
+                && model_loaded
+                && idle_unload.is_some_and(|after| last_activity.elapsed() >= after)
+            {
+                let _turn = self
+                    .turn
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                self.transcriber.unload();
+                model_loaded = false;
+            }
+            let unload_in = (active.is_none() && model_loaded)
+                .then(|| idle_unload.map(|after| after.saturating_sub(last_activity.elapsed())))
+                .flatten();
+            let command = match self.next_command(&commands, &mut active, limit, unload_in) {
                 Ok(Some(command)) => command,
                 Ok(None) => continue,
                 Err(_) => return,
             };
             match (command, active.take()) {
-                (Command::Toggle { raw }, None) => active = self.start(raw),
+                (Command::Toggle { raw }, None) => {
+                    active = self.start(raw);
+                    if active.is_some() {
+                        model_loaded = true;
+                        last_activity = Instant::now();
+                    }
+                }
                 (Command::Toggle { raw }, Some(mut recording)) => {
                     recording.raw = raw_at_either_tap(recording.raw, raw);
                     self.finish(recording);
                     finished_at = Some(Instant::now());
+                    last_activity = Instant::now();
                     // Taps made while the text was processed are stale.
                     discard_commands(&commands);
                 }
                 (Command::Cancel, Some(recording)) => {
                     // Stops the worker before hiding, so no live text comes back.
                     drop(recording);
+                    last_activity = Instant::now();
                     self.show(UiEvent::Hidden);
                     self.hub.finished(None, false);
                 }
@@ -127,16 +153,17 @@ impl Controller {
         commands: &Receiver<Command>,
         active: &mut Option<Recording>,
         limit: Duration,
+        unload_in: Option<Duration>,
     ) -> Result<Option<Command>, mpsc::RecvError> {
         let Some(recording) = active else {
-            if !self.restart.load(Ordering::SeqCst) {
-                return commands.recv().map(Some);
-            }
-            // A restart waits for a review; check again each second.
-            return match commands.recv_timeout(Duration::from_secs(1)) {
-                Ok(command) => Ok(Some(command)),
-                Err(RecvTimeoutError::Timeout) => Ok(None),
-                Err(RecvTimeoutError::Disconnected) => Err(mpsc::RecvError),
+            let wait = idle_wait(self.restart.load(Ordering::SeqCst), unload_in);
+            return match wait {
+                None => commands.recv().map(Some),
+                Some(timeout) => match commands.recv_timeout(timeout) {
+                    Ok(command) => Ok(Some(command)),
+                    Err(RecvTimeoutError::Timeout) => Ok(None),
+                    Err(RecvTimeoutError::Disconnected) => Err(mpsc::RecvError),
+                },
             };
         };
         if recording.lock.locked() {
@@ -406,6 +433,14 @@ fn live_end(dictionary: &Dictionary, text: &str) -> String {
 
 fn discard_commands(commands: &Receiver<Command>) {
     while commands.try_recv().is_ok() {}
+}
+
+fn idle_wait(restarting: bool, unload_in: Option<Duration>) -> Option<Duration> {
+    let restart_wait = restarting.then_some(Duration::from_secs(1));
+    match (restart_wait, unload_in) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 fn millis(duration: Duration) -> u64 {

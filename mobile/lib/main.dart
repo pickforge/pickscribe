@@ -56,6 +56,14 @@ class _PickScribeAppState extends State<PickScribeApp> with WidgetsBindingObserv
   }
 
   @override
+  void didHaveMemoryPressure() {
+    PaintingBinding.instance.imageCache.clear();
+    PaintingBinding.instance.imageCache.clearLiveImages();
+    widget.services.system.clearAppCache();
+    widget.services.pipeline.restNow();
+  }
+
+  @override
   Widget build(BuildContext context) {
     return ServicesScope(
       services: widget.services,
