@@ -111,28 +111,60 @@ class Dictionary {
   String get prompt => terms.isEmpty ? '' : 'Glossary: ${terms.join(', ')}.';
 
   /// Replaces each heard word with its correction, matching whole words and ignoring case.
-  String apply(String text) => entries
-      .where((entry) => entry.isCorrection)
-      .fold(text, (text, entry) => replaceWord(text, entry.heard!, entry.text));
+  String apply(String text) {
+    if (text.isEmpty) return text;
+    var current = text;
+    String? lower;
+    for (final entry in entries) {
+      final heard = entry.heard;
+      if (heard == null) continue;
+      lower ??= current.toLowerCase();
+      final heardLower = heard.toLowerCase();
+      if (!lower.contains(heardLower)) continue;
+      final replaced = replaceWord(current, heard, entry.text);
+      if (!identical(replaced, current) && replaced != current) {
+        current = replaced;
+        lower = null;
+      }
+    }
+    return current;
+  }
 }
 
 /// Replaces whole-word, case-insensitive matches of [heard] in [text] with [meant].
 String replaceWord(String text, String heard, String meant) {
+  final needle = heard.toLowerCase().runes.toList();
+  if (needle.isEmpty) return text;
   final chars = text.runes.toList();
-  final length = heard.runes.length;
-  final lower = heard.toLowerCase();
+  final lowerChars = text.toLowerCase().runes.toList();
+  final sameLength = lowerChars.length == chars.length;
   final out = StringBuffer();
+  var changed = false;
   var i = 0;
   while (i < chars.length) {
-    if (_wordAt(chars, i, length, lower)) {
+    final matched = sameLength
+        ? _wordAtFast(chars, lowerChars, i, needle)
+        : _wordAt(chars, i, needle.length, heard.toLowerCase());
+    if (matched) {
       out.write(meant);
-      i += length;
+      i += needle.length;
+      changed = true;
     } else {
       out.writeCharCode(chars[i]);
       i += 1;
     }
   }
-  return out.toString();
+  return changed ? out.toString() : text;
+}
+
+bool _wordAtFast(List<int> chars, List<int> lowerChars, int at, List<int> needle) {
+  final end = at + needle.length;
+  if (end > chars.length) return false;
+  for (var j = 0; j < needle.length; j++) {
+    if (lowerChars[at + j] != needle[j]) return false;
+  }
+  return (at == 0 || !_isWordChar(chars[at - 1])) &&
+      (end == chars.length || !_isWordChar(chars[end]));
 }
 
 bool _wordAt(List<int> chars, int at, int length, String lower) {

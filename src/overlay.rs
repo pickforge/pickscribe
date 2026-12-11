@@ -86,6 +86,7 @@ struct View {
     levels: VecDeque<f32>,
     now_us: i64,
     last_sample_us: i64,
+    last_draw_us: i64,
     notice_id: u64,
     /// Live text while recording; empty shows the capsule as it looks without it.
     text: String,
@@ -100,6 +101,7 @@ impl Default for View {
             levels: VecDeque::from(vec![0.0; BARS]),
             now_us: 0,
             last_sample_us: 0,
+            last_draw_us: 0,
             notice_id: 0,
             text: String::new(),
             width: WIDTH,
@@ -114,6 +116,8 @@ struct Widgets {
     label: gtk::Label,
     live: gtk::Label,
     view: Rc<RefCell<View>>,
+    level: Level,
+    tick: Rc<RefCell<Option<gtk::TickCallbackId>>>,
 }
 
 pub fn check_supported() -> anyhow::Result<()> {
@@ -166,12 +170,6 @@ fn build(app: &gtk::Application, events: async_channel::Receiver<UiEvent>, level
     area.set_draw_func(move |_, cr, width, height| {
         draw(cr, f64::from(width), f64::from(height), &draw_view.borrow())
     });
-    let tick_view = Rc::clone(&view);
-    area.add_tick_callback(move |area, clock| {
-        tick(&mut tick_view.borrow_mut(), clock.frame_time(), &level);
-        area.queue_draw();
-        glib::ControlFlow::Continue
-    });
 
     let label = gtk::Label::builder()
         .halign(gtk::Align::Center)
@@ -207,6 +205,8 @@ fn build(app: &gtk::Application, events: async_channel::Receiver<UiEvent>, level
         label,
         live,
         view,
+        level,
+        tick: Rc::new(RefCell::new(None)),
     };
     glib::spawn_future_local(async move {
         while let Ok(event) = events.recv().await {
@@ -227,16 +227,59 @@ fn install_css() {
     }
 }
 
-fn tick(view: &mut View, now_us: i64, level: &Level) {
+/// Updates animation state and returns whether a redraw is due (capped to ~30 fps).
+fn tick(view: &mut View, now_us: i64, level: &Level) -> bool {
     view.now_us = now_us;
-    if matches!(view.mode, Mode::Listening { .. })
-        && now_us - view.last_sample_us >= SAMPLE_EVERY_US
-    {
-        view.last_sample_us = now_us;
-        view.levels.pop_front();
-        view.levels
-            .push_back(bar_height(f32::from_bits(level.load(Ordering::Relaxed))));
+    match view.mode {
+        Mode::Listening { .. } => {
+            if view.last_sample_us != 0 && now_us - view.last_sample_us < SAMPLE_EVERY_US {
+                return false;
+            }
+            view.last_sample_us = now_us;
+            view.last_draw_us = now_us;
+            view.levels.pop_front();
+            view.levels
+                .push_back(bar_height(f32::from_bits(level.load(Ordering::Relaxed))));
+            true
+        }
+        Mode::Thinking { .. } => {
+            if view.last_draw_us != 0 && now_us - view.last_draw_us < SAMPLE_EVERY_US {
+                return false;
+            }
+            view.last_draw_us = now_us;
+            true
+        }
+        Mode::Hidden | Mode::Notice => false,
     }
+}
+
+/// Attaches the GTK frame-clock tick only while the capsule animates, so idle and static
+/// notice states cause zero wakeups.
+fn sync_tick(widgets: &Widgets, animate: bool) {
+    if !animate {
+        if let Some(id) = widgets.tick.borrow_mut().take() {
+            id.remove();
+        }
+        return;
+    }
+    if widgets.tick.borrow().is_some() {
+        return;
+    }
+    let view = Rc::clone(&widgets.view);
+    let level = widgets.level.clone();
+    let slot = Rc::clone(&widgets.tick);
+    let id = widgets.area.add_tick_callback(move |area, clock| {
+        let mut view = view.borrow_mut();
+        if matches!(view.mode, Mode::Hidden | Mode::Notice) {
+            *slot.borrow_mut() = None;
+            return glib::ControlFlow::Break;
+        }
+        if tick(&mut view, clock.frame_time(), &level) {
+            area.queue_draw();
+        }
+        glib::ControlFlow::Continue
+    });
+    *widgets.tick.borrow_mut() = Some(id);
 }
 
 /// Maps microphone RMS to 0..1. The curve lifts quiet speech so the bars react to it.
@@ -256,10 +299,15 @@ fn apply(widgets: &Widgets, event: UiEvent) {
             UiEvent::Listening { raw } => {
                 view.mode = Mode::Listening { raw: *raw };
                 view.levels.iter_mut().for_each(|level| *level = 0.0);
+                view.last_sample_us = 0;
+                view.last_draw_us = 0;
                 view.text.clear();
             }
             // The text heard so far stays while the rest is processed.
-            UiEvent::Thinking { raw } => view.mode = Mode::Thinking { raw: *raw },
+            UiEvent::Thinking { raw } => {
+                view.mode = Mode::Thinking { raw: *raw };
+                view.last_draw_us = 0;
+            }
             UiEvent::Hidden => view.mode = Mode::Hidden,
             UiEvent::Notice(_) => {
                 view.mode = Mode::Notice;
@@ -272,25 +320,32 @@ fn apply(widgets: &Widgets, event: UiEvent) {
     };
     match event {
         UiEvent::Hidden => {
+            sync_tick(widgets, false);
             widgets.window.set_visible(false);
             // A hidden capsule holds no text.
             clear_text(widgets);
         }
         UiEvent::Notice(text) => {
+            sync_tick(widgets, false);
             clear_text(widgets);
             widgets.label.set_text(&text);
             widgets.label.set_visible(true);
             widgets.window.set_visible(true);
+            widgets.area.queue_draw();
             hide_notice_later(widgets.clone(), notice);
         }
         UiEvent::Listening { .. } => {
             clear_text(widgets);
             widgets.label.set_visible(false);
             widgets.window.set_visible(true);
+            widgets.area.queue_draw();
+            sync_tick(widgets, true);
         }
         UiEvent::Thinking { .. } => {
             widgets.label.set_visible(false);
             widgets.window.set_visible(true);
+            widgets.area.queue_draw();
+            sync_tick(widgets, true);
         }
         UiEvent::Live(_) => {}
     }
@@ -476,5 +531,23 @@ mod tests {
             assert_eq!(wave.len(), BARS);
             assert!(wave.iter().all(|level| (0.1..=0.7).contains(level)));
         }
+    }
+
+    #[test]
+    fn tick_throttles_redraws_to_30fps_and_stays_silent_when_static() {
+        let level = Level::default();
+        let mut view = View::default();
+        assert!(!tick(&mut view, 100_000, &level));
+        view.mode = Mode::Notice;
+        assert!(!tick(&mut view, 200_000, &level));
+        view.mode = Mode::Listening { raw: false };
+        assert!(tick(&mut view, 100_000, &level));
+        assert!(!tick(&mut view, 110_000, &level));
+        assert!(tick(&mut view, 133_000, &level));
+        view.mode = Mode::Thinking { raw: false };
+        view.last_draw_us = 0;
+        assert!(tick(&mut view, 200_000, &level));
+        assert!(!tick(&mut view, 210_000, &level));
+        assert!(tick(&mut view, 233_000, &level));
     }
 }

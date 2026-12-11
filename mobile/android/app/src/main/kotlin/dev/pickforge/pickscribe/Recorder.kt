@@ -13,8 +13,10 @@ class Recorder {
     private var thread: Thread? = null
     private val chunks = mutableListOf<FloatArray>()
 
-    // How many chunks takeNew or stop has already returned.
-    private var taken = 0
+    // Tracked incrementally so chunks already handed to Dart are freed at once instead of
+    // duplicating the entire recording in Kotlin heap.
+    private var totalSamples = 0
+    private var hadNonZero = false
 
     /** Loudness of the latest chunk, from 0 to 1, for the bubble's waveform. */
     @Volatile
@@ -47,7 +49,8 @@ class Recorder {
         }
         synchronized(chunks) {
             chunks.clear()
-            taken = 0
+            totalSamples = 0
+            hadNonZero = false
         }
         audio.startRecording()
         if (audio.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
@@ -73,24 +76,22 @@ class Recorder {
         audio.release()
         level = 0f
         return synchronized(chunks) {
-            length = chunks.sumOf { it.size }
-            silenced = flagged && chunks.all { chunk -> chunk.all { it == 0f } }
-            val rest = takeRest()
-            chunks.clear()
-            rest
+            length = totalSamples
+            silenced = flagged && !hadNonZero
+            takeRest()
         }
     }
 
-    // Callers hold the chunks lock.
+    // Callers hold the chunks lock. Drains chunks so streamed audio is not retained twice.
     private fun takeRest(): FloatArray {
-        val fresh = chunks.subList(taken, chunks.size)
-        val out = FloatArray(fresh.sumOf { it.size })
+        if (chunks.isEmpty()) return FloatArray(0)
+        val out = FloatArray(chunks.sumOf { it.size })
         var offset = 0
-        for (chunk in fresh) {
+        for (chunk in chunks) {
             chunk.copyInto(out, offset)
             offset += chunk.size
         }
-        taken = chunks.size
+        chunks.clear()
         return out
     }
 
@@ -100,8 +101,13 @@ class Recorder {
             val read = audio.read(buffer, 0, CHUNK, AudioRecord.READ_BLOCKING)
             if (read <= 0) break
             val chunk = if (read == CHUNK) buffer else buffer.copyOf(read)
-            synchronized(chunks) { chunks.add(chunk) }
-            level = rms(chunk)
+            val nonZero = chunk.any { it != 0f }
+            synchronized(chunks) {
+                chunks.add(chunk)
+                totalSamples += chunk.size
+                if (nonZero) hadNonZero = true
+            }
+            level = if (nonZero) rms(chunk) else 0f
         }
     }
 

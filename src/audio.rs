@@ -20,6 +20,8 @@ pub struct Recorder {
 struct Capture {
     pcm: Vec<f32>,
     resampler: Resampler,
+    /// Scratch buffer reused for downmixing multi-channel input without allocating per callback.
+    mono: Vec<f32>,
 }
 
 /// Reads the recording while it runs, so parts can be transcribed before the stop tap.
@@ -69,6 +71,7 @@ impl Recorder {
         let capture = Arc::new(Mutex::new(Capture {
             pcm: Vec::new(),
             resampler: Resampler::new(config.sample_rate, SAMPLE_RATE),
+            mono: Vec::new(),
         }));
         let sink = Arc::clone(&capture);
         let channels = usize::from(config.channels.max(1));
@@ -76,13 +79,27 @@ impl Recorder {
         let stream = device.build_input_stream::<f32, _, _>(
             config,
             move |data, _| {
-                let mono: Vec<f32> = data
-                    .chunks(channels)
-                    .map(|frame| frame.iter().sum::<f32>() / frame.len() as f32)
-                    .collect();
-                level.store(rms(&mono).to_bits(), Ordering::Relaxed);
+                if channels == 1 {
+                    level.store(rms(data).to_bits(), Ordering::Relaxed);
+                    let mut capture = sink.lock().unwrap();
+                    let Capture { pcm, resampler, .. } = &mut *capture;
+                    let room = usize::try_from(limit.saturating_sub(resampler.received))
+                        .unwrap_or(usize::MAX);
+                    resampler.push(&data[..data.len().min(room)], pcm);
+                    return;
+                }
                 let mut capture = sink.lock().unwrap();
-                let Capture { pcm, resampler } = &mut *capture;
+                let Capture {
+                    pcm,
+                    resampler,
+                    mono,
+                } = &mut *capture;
+                mono.clear();
+                mono.extend(
+                    data.chunks(channels)
+                        .map(|frame| frame.iter().sum::<f32>() / frame.len() as f32),
+                );
+                level.store(rms(mono).to_bits(), Ordering::Relaxed);
                 let room =
                     usize::try_from(limit.saturating_sub(resampler.received)).unwrap_or(usize::MAX);
                 resampler.push(&mono[..mono.len().min(room)], pcm);
@@ -102,7 +119,7 @@ impl Recorder {
     pub fn finish(self) -> Vec<f32> {
         drop(self.stream);
         let mut capture = self.capture.lock().unwrap();
-        let Capture { pcm, resampler } = &mut *capture;
+        let Capture { pcm, resampler, .. } = &mut *capture;
         resampler.finish(pcm);
         std::mem::take(pcm)
     }

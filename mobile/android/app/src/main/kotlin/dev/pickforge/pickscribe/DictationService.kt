@@ -2,11 +2,17 @@ package dev.pickforge.pickscribe
 
 import android.Manifest
 import android.accessibilityservice.AccessibilityService
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.util.Log
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
@@ -26,8 +32,35 @@ class DictationService : AccessibilityService(), Bubble.Actions {
     private lateinit var bubble: Bubble
     private lateinit var caption: Caption
     private lateinit var pipeline: MethodChannel
+    private lateinit var thermal: ThermalMonitor
     private val recorder = Recorder()
     private val main = Handler(Looper.getMainLooper())
+    private var screenReceiverRegistered = false
+    private var screenOn = true
+    private var currentEventMask = -1
+    private val refreshTask = Runnable { refresh() }
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    screenOn = false
+                    main.removeCallbacks(refreshTask)
+                    if (state == State.IDLE) {
+                        bubble.hide()
+                        setEventMask(EVENTS_SCREEN_OFF)
+                        pipeline.invokeMethod("rest", null)
+                    }
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    screenOn = true
+                    if (state == State.IDLE) {
+                        setEventMask(EVENTS_IDLE)
+                        scheduleRefresh(REFRESH_FAST_MS)
+                    }
+                }
+            }
+        }
+    }
 
     // Sends the audio to the pipeline while the user speaks, so a streaming model keeps up and
     // Whisper can transcribe finished parts.
@@ -38,7 +71,7 @@ class DictationService : AccessibilityService(), Bubble.Actions {
             if (pcm.isNotEmpty()) {
                 pipeline.invokeMethod(
                     "audio",
-                    mapOf("session" to session, "pcm" to pcm, "thermal" to thermalStatus()),
+                    mapOf("session" to session, "pcm" to pcm, "thermal" to thermal.status),
                 )
             }
             main.postDelayed(this, STREAM_MS)
@@ -72,6 +105,18 @@ class DictationService : AccessibilityService(), Bubble.Actions {
         // The caption follows a drag, the slide to the edge, a rotation, and a fold.
         bubble.onMoved = { caption.place(bubble.frame, bubble.area) }
         prefs.listen(prefsListener)
+        thermal = ThermalMonitor(this).also { it.start() }
+        screenOn = getSystemService(PowerManager::class.java)?.isInteractive ?: true
+        val screenFilter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(screenReceiver, screenFilter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(screenReceiver, screenFilter)
+        }
+        screenReceiverRegistered = true
         val engine = FlutterEngineCache.getInstance().get(PickScribeApplication.ENGINE_ID)
             ?: error("the Flutter engine starts with the application")
         pipeline = MethodChannel(engine.dartExecutor.binaryMessenger, PIPELINE_CHANNEL)
@@ -86,7 +131,39 @@ class DictationService : AccessibilityService(), Bubble.Actions {
         refresh()
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent) = refresh()
+    override fun onAccessibilityEvent(event: AccessibilityEvent) {
+        if (state != State.IDLE || !screenOn) return
+        val type = event.eventType
+        if (bubble.isShown &&
+            (type == AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED ||
+                type == AccessibilityEvent.TYPE_VIEW_CLICKED)
+        ) {
+            return
+        }
+        val delay = if (type == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
+            type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        ) {
+            REFRESH_FAST_MS
+        } else {
+            REFRESH_DEBOUNCE_MS
+        }
+        scheduleRefresh(delay)
+    }
+
+    private fun scheduleRefresh(delayMs: Long) {
+        main.removeCallbacks(refreshTask)
+        main.postDelayed(refreshTask, delayMs)
+    }
+
+    // Updates Android's accessibility filter only when the desired mask changes, keeping the
+    // process asleep (and frozen by Samsung Freecess) when the keyboard is closed or screen off.
+    private fun setEventMask(mask: Int) {
+        if (mask == currentEventMask) return
+        val info = serviceInfo ?: return
+        info.eventTypes = mask
+        serviceInfo = info
+        currentEventMask = mask
+    }
 
     override fun onInterrupt() = Unit
 
@@ -97,12 +174,18 @@ class DictationService : AccessibilityService(), Bubble.Actions {
 
     override fun onDestroy() {
         // A result that arrives after this point must not touch the clipboard or the windows.
+        main.removeCallbacks(refreshTask)
         if (state != State.IDLE) stopWork()
         session++
         state = State.IDLE
         field = null
         finishWhenBegun = null
         // The system can unbind the service before it connects.
+        if (screenReceiverRegistered) {
+            unregisterReceiver(screenReceiver)
+            screenReceiverRegistered = false
+        }
+        if (::thermal.isInitialized) thermal.stop()
         if (::prefs.isInitialized) prefs.stopListening(prefsListener)
         if (::pipeline.isInitialized) pipeline.setMethodCallHandler(null)
         if (::caption.isInitialized) caption.remove()
@@ -113,23 +196,36 @@ class DictationService : AccessibilityService(), Bubble.Actions {
     /** Shows the bubble over a focused, editable, non-password field while the keyboard is up. */
     private fun refresh() {
         if (state != State.IDLE) return
+        if (!screenOn) {
+            bubble.hide()
+            setEventMask(EVENTS_SCREEN_OFF)
+            pipeline.invokeMethod("rest", null)
+            return
+        }
+        if (!keyboardVisible()) {
+            logVisibility(null, "the keyboard is closed")
+            bubble.hide()
+            setEventMask(EVENTS_IDLE)
+            return
+        }
         val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         val app = focused?.packageName?.toString()
         val hiddenBecause = when {
             focused == null -> "no field has input focus"
             !focused.isEditable -> "the focused view is not editable"
             focused.isPassword -> "the field is a password"
-            !keyboardVisible() -> "the keyboard is closed"
             !prefs.allows(app) -> "the bubble is snoozed or blocked here"
             else -> null
         }
         logVisibility(app, hiddenBecause)
         if (hiddenBecause == null) {
             bubbleApp = app
+            setEventMask(EVENTS_BUBBLE_SHOWN)
             // The model loads now, so the first tap does not wait for it.
             if (bubble.show()) pipeline.invokeMethod("warm", null)
         } else {
             bubble.hide()
+            setEventMask(EVENTS_KEYBOARD_OPEN_HIDDEN)
         }
     }
 
@@ -185,13 +281,16 @@ class DictationService : AccessibilityService(), Bubble.Actions {
         this.raw = raw
         session++
         state = State.LISTENING
+        main.removeCallbacks(refreshTask)
+        // No accessibility IPC is needed while recording or thinking.
+        setEventMask(EVENTS_SCREEN_OFF)
         begun = false
         finishWhenBegun = null
         val mine = session
         // The pipeline loads the model now, while the user speaks.
         pipeline.invokeMethod(
             "begin",
-            mapOf("session" to session, "thermal" to thermalStatus()),
+            mapOf("session" to session, "thermal" to thermal.status),
             object : MethodChannel.Result {
                 override fun success(result: Any?) {
                     if (mine != session || state == State.IDLE) return
@@ -240,7 +339,7 @@ class DictationService : AccessibilityService(), Bubble.Actions {
                     "pcm" to rest,
                     "raw" to raw,
                     "app" to app,
-                    "thermal" to thermalStatus(),
+                    "thermal" to thermal.status,
                 ),
                 object : MethodChannel.Result {
                     override fun success(result: Any?) {
@@ -347,6 +446,18 @@ class DictationService : AccessibilityService(), Bubble.Actions {
     companion object {
         const val PIPELINE_CHANNEL = "pickscribe/pipeline"
         private const val STREAM_MS = 100L
+        private const val REFRESH_FAST_MS = 60L
+        private const val REFRESH_DEBOUNCE_MS = 120L
+        private const val EVENTS_SCREEN_OFF = 0
+        private const val EVENTS_IDLE = AccessibilityEvent.TYPE_WINDOWS_CHANGED
+        private const val EVENTS_BUBBLE_SHOWN =
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED or
+                AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
+                AccessibilityEvent.TYPE_VIEW_FOCUSED
+        private const val EVENTS_KEYBOARD_OPEN_HIDDEN =
+            EVENTS_BUBBLE_SHOWN or
+                AccessibilityEvent.TYPE_VIEW_CLICKED or
+                AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED
         private const val TAG = "PickScribe"
     }
 }

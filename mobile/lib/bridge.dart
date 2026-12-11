@@ -155,6 +155,11 @@ class SystemState extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Drops cached app labels and icon bytes when Android asks to trim memory.
+  void clearAppCache() {
+    _apps.clear();
+  }
+
   /// The app's name and icon, or null until they load. Asking starts the load.
   AppInfo? app(String package) {
     final known = _apps[package];

@@ -52,6 +52,7 @@ class Bubble(
     private val density get() = context.resources.displayMetrics.density
     private val params = overlayParams(sizePx(), sizePx()).apply { gravity = Gravity.TOP or Gravity.START }
     private var shown = false
+    val isShown: Boolean get() = shown
     private var target: TextView? = null
     private var longPressCheck: Runnable? = null
     private var menu: View? = null

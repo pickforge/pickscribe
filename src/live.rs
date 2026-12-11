@@ -35,7 +35,24 @@ const LANGUAGE_MIN: usize = 4 * SAMPLE_RATE as usize;
 /// Speech to text, behind a trait so the parts logic runs in tests without a model.
 pub trait Engine: Send + Sync + 'static {
     /// Transcribes 16 kHz mono audio. Without a language, the engine picks one and reports it.
-    fn transcribe(&self, pcm: &[f32], prompt: &str, language: Option<&str>) -> Result<Transcript>;
+    /// When `preview` is true, the engine may decode faster (e.g. greedy) since the text is
+    /// only shown live and never enters the final transcript.
+    fn transcribe(
+        &self,
+        pcm: &[f32],
+        prompt: &str,
+        language: Option<&str>,
+        preview: bool,
+    ) -> Result<Transcript>;
+
+    /// Loads the model back into memory if it was unloaded while idle.
+    fn warm_up(&self) {}
+
+    /// Stops any transcription in progress.
+    fn abort(&self) {}
+
+    /// Clears a previous abort before the next transcription begins.
+    fn clear_abort(&self) {}
 
     /// Drops what the engine keeps of the last recording.
     fn forget(&self) {}
@@ -294,7 +311,12 @@ impl Session {
         let spoken = self.levels.spoken(span.0, span.1);
         let (from, to) = match used {
             _ if spoken >= MIN_SPOKEN => span,
-            Use::LastText if self.texts.is_empty() && end > start => (start, end),
+            // Keep a real short single word (e.g. 90 ms "no") when no earlier part produced
+            // text, but skip confirmed pure silence (`spoken == 0 && has_floor()`).
+            Use::LastText if self.texts.is_empty() && spoken > 0 => span,
+            Use::LastText if self.texts.is_empty() && !self.levels.has_floor() && end > start => {
+                (start, end)
+            }
             _ => return Ok(None),
         };
         let trust = match used {
@@ -305,7 +327,8 @@ impl Session {
         let prompt = self.prompt();
         let known = self.language.as_ref().filter(|(held, _)| *held >= trust);
         let known = known.map(|(_, language)| language.as_str());
-        let heard = engine.transcribe(&self.audio[from..to], &prompt, known)?;
+        let heard =
+            engine.transcribe(&self.audio[from..to], &prompt, known, used == Use::Preview)?;
         if known.is_none() {
             self.language = Some((trust, heard.language.clone()));
         }
@@ -364,6 +387,9 @@ struct Control {
     cancelled: AtomicBool,
     /// Set at the stop tap. The worker then starts no new job and waits for the recording.
     stopping: AtomicBool,
+    /// Tracks whether the worker is running a throwaway preview so `quiet()` can abort it
+    /// without ever aborting a real part or `finish()`.
+    previewing: Mutex<bool>,
     /// Open while live text may reach the capsule. Live text is sent with this held, so
     /// nothing is shown once it is closed.
     showing: Mutex<bool>,
@@ -386,17 +412,43 @@ impl Control {
             send();
         }
     }
+
+    fn begin_preview(&self, engine: &impl Engine) -> bool {
+        let mut previewing = self
+            .previewing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !self.open() {
+            return false;
+        }
+        engine.clear_abort();
+        *previewing = true;
+        true
+    }
+
+    fn end_preview(&self, engine: &impl Engine) {
+        let mut previewing = self
+            .previewing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *previewing = false;
+        if !self.cancelled.load(Ordering::SeqCst) {
+            engine.clear_abort();
+        }
+    }
 }
 
 /// The whole recording and the dictionary terms, as they are at the stop tap.
 type Stop = (Vec<f32>, Vec<String>);
 
 /// The background transcription of one recording. Dropping it cancels the work: the part in
-/// progress runs out on its own thread and its result is dropped.
+/// progress is aborted on its own thread and its result is dropped.
 pub struct Worker {
     control: Arc<Control>,
+    abort: Arc<dyn Fn() + Send + Sync>,
     stop: Sender<Stop>,
     done: Receiver<Result<Option<Assembly>>>,
+    finished: bool,
 }
 
 impl Worker {
@@ -413,35 +465,53 @@ impl Worker {
         let control = Arc::new(Control {
             cancelled: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
+            previewing: Mutex::new(false),
             showing: Mutex::new(true),
         });
         let (stop, stopped) = mpsc::channel();
         let (finished, done) = mpsc::channel();
         let shared = Arc::clone(&control);
+        let aborter = Arc::clone(&engine);
+        let abort: Arc<dyn Fn() + Send + Sync> = Arc::new(move || aborter.abort());
         std::thread::spawn(move || {
             let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
             // Runs after the text is handed over, and also when the work panics.
             let _forget = Forget(&*engine);
+            engine.clear_abort();
+            engine.warm_up();
             let result = work(&*engine, session, source, show, &shared, &stopped);
             // No one waits for the result of a cancelled recording.
             let _ = finished.send(result);
         });
         Self {
             control,
+            abort,
             stop,
             done,
+            finished: false,
         }
     }
 
-    /// Stops live text and new jobs, for the stop tap. The job in progress still ends.
+    /// Stops live text and new jobs, for the stop tap. Any throwaway preview in progress is
+    /// aborted at once; a real part in progress still ends.
     pub fn quiet(&self) {
+        let previewing = self
+            .control
+            .previewing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         self.control.stopping.store(true, Ordering::SeqCst);
+        if *previewing {
+            (self.abort)();
+        }
+        drop(previewing);
         self.control.close();
     }
 
     /// Hands over the whole recording and the dictionary terms as they are now, and waits
     /// for the part in progress and the tail.
-    pub fn finish(self, recording: Vec<f32>, terms: &[&str]) -> Result<Assembly> {
+    pub fn finish(mut self, recording: Vec<f32>, terms: &[&str]) -> Result<Assembly> {
+        self.finished = true;
         self.quiet();
         let terms = terms.iter().map(|term| term.to_string()).collect();
         // A worker that panicked has hung up; the missing result reports that.
@@ -466,7 +536,11 @@ impl<E: Engine> Drop for Forget<'_, E> {
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
         self.control.cancelled.store(true, Ordering::SeqCst);
+        (self.abort)();
         self.control.close();
     }
 }
@@ -480,6 +554,10 @@ fn work<E: Engine>(
     stopped: &Receiver<Stop>,
 ) -> Result<Option<Assembly>> {
     let finish = |mut session: Session, (recording, terms): Stop| {
+        if control.cancelled.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        engine.clear_abort();
         let terms: Vec<_> = terms.iter().map(String::as_str).collect();
         session.retune(&terms);
         session.finish(&recording, engine).map(Some)
@@ -503,7 +581,7 @@ fn work<E: Engine>(
         let fresh = source(session.len());
         session.extend(&fresh);
         if let Some(job) = session.next_job().filter(|_| control.open()) {
-            session.run(job, engine);
+            run_job(&mut session, job, engine, control);
             control.show(|| show(session.live_text()));
             continue;
         }
@@ -512,6 +590,18 @@ fn work<E: Engine>(
             Err(RecvTimeoutError::Disconnected) => return Ok(None),
             Err(RecvTimeoutError::Timeout) => {}
         }
+    }
+}
+
+fn run_job<E: Engine>(session: &mut Session, job: Job, engine: &E, control: &Control) {
+    if matches!(job, Job::Preview { .. }) {
+        if !control.begin_preview(engine) {
+            return;
+        }
+        session.run(job, engine);
+        control.end_preview(engine);
+    } else {
+        session.run(job, engine);
     }
 }
 
@@ -545,6 +635,7 @@ mod tests {
             pcm: &[f32],
             prompt: &str,
             language: Option<&str>,
+            _preview: bool,
         ) -> Result<Transcript> {
             let mut calls = self.calls.lock().unwrap();
             let text = self.texts.get(calls.len()).copied().unwrap_or("extra");
@@ -714,7 +805,7 @@ mod tests {
     struct FailsLater(Mutex<bool>);
 
     impl Engine for FailsLater {
-        fn transcribe(&self, _: &[f32], _: &str, _: Option<&str>) -> Result<Transcript> {
+        fn transcribe(&self, _: &[f32], _: &str, _: Option<&str>, _: bool) -> Result<Transcript> {
             if std::mem::replace(&mut *self.0.lock().unwrap(), true) {
                 return Err(anyhow!("no memory"));
             }
@@ -748,7 +839,7 @@ mod tests {
     struct FailsOnce(Mutex<usize>);
 
     impl Engine for FailsOnce {
-        fn transcribe(&self, _: &[f32], _: &str, _: Option<&str>) -> Result<Transcript> {
+        fn transcribe(&self, _: &[f32], _: &str, _: Option<&str>, _: bool) -> Result<Transcript> {
             let mut calls = self.0.lock().unwrap();
             *calls += 1;
             if *calls == 1 {
@@ -938,7 +1029,7 @@ mod tests {
     struct Broken;
 
     impl Engine for Broken {
-        fn transcribe(&self, _: &[f32], _: &str, _: Option<&str>) -> Result<Transcript> {
+        fn transcribe(&self, _: &[f32], _: &str, _: Option<&str>, _: bool) -> Result<Transcript> {
             Err(anyhow!("no memory"))
         }
     }
@@ -981,7 +1072,7 @@ mod tests {
     }
 
     impl Engine for Gate {
-        fn transcribe(&self, _: &[f32], _: &str, _: Option<&str>) -> Result<Transcript> {
+        fn transcribe(&self, _: &[f32], _: &str, _: Option<&str>, _: bool) -> Result<Transcript> {
             self.entered.lock().unwrap().send(()).unwrap();
             self.release.lock().unwrap().recv().unwrap();
             Ok(Transcript {
@@ -1101,7 +1192,13 @@ mod tests {
     }
 
     impl Engine for Forgetful {
-        fn transcribe(&self, _: &[f32], _: &str, language: Option<&str>) -> Result<Transcript> {
+        fn transcribe(
+            &self,
+            _: &[f32],
+            _: &str,
+            language: Option<&str>,
+            _: bool,
+        ) -> Result<Transcript> {
             assert!(!self.panics, "the engine broke");
             Ok(Transcript {
                 text: "heard".into(),
@@ -1164,5 +1261,94 @@ mod tests {
         assert!(engine.calls().is_empty());
         drop(earlier);
         assert_eq!(worker.finish(audio, &[]).unwrap().text, "hello");
+    }
+
+    #[test]
+    fn confirmed_silence_is_not_sent_to_the_engine_on_finish() {
+        let audio = recording(&[(3.0, false)]);
+        let engine = Script::new(&["hallucination"]);
+        let assembly = replay(&engine, &[], &audio).unwrap();
+        assert!(assembly.text.is_empty());
+        assert!(engine.calls().is_empty());
+    }
+
+    #[test]
+    fn a_short_single_word_surrounded_by_silence_is_still_transcribed() {
+        let audio = recording(&[(0.3, false), (0.09, true), (0.81, false)]);
+        let engine = Script::new(&["no"]);
+        let assembly = replay(&engine, &[], &audio).unwrap();
+        assert_eq!(assembly.text, "no");
+        assert_eq!(engine.calls().len(), 1);
+    }
+
+    #[test]
+    fn intentionally_repeated_phrases_across_separate_parts_are_kept() {
+        let audio = recording(&[(5.0, true), (1.0, false), (5.0, true), (0.5, false)]);
+        let engine = Script::new(&["I said no.", "I said no."]);
+        let assembly = replay(&engine, &[], &audio).unwrap();
+        assert_eq!(assembly.text, "I said no. I said no.");
+    }
+
+    /// Blocks inside preview calls until aborted, then succeeds on the final call.
+    struct PreviewAbort {
+        entered: Mutex<Sender<()>>,
+        aborted: AtomicBool,
+        saw_preview: AtomicBool,
+    }
+
+    impl Engine for PreviewAbort {
+        fn transcribe(
+            &self,
+            _: &[f32],
+            _: &str,
+            language: Option<&str>,
+            preview: bool,
+        ) -> Result<Transcript> {
+            if preview {
+                self.saw_preview.store(true, Ordering::SeqCst);
+                let _ = self.entered.lock().unwrap().send(());
+                while !self.aborted.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                return Err(anyhow!("aborted"));
+            }
+            assert!(!self.aborted.load(Ordering::SeqCst));
+            Ok(Transcript {
+                text: "final".into(),
+                doubtful: Vec::new(),
+                language: language.unwrap_or("pt").into(),
+            })
+        }
+
+        fn abort(&self) {
+            self.aborted.store(true, Ordering::SeqCst);
+        }
+
+        fn clear_abort(&self) {
+            self.aborted.store(false, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn stop_tap_aborts_an_in_flight_preview_and_still_transcribes_the_final_text() {
+        let audio = recording(&[(4.0, true)]);
+        let (entered, started) = mpsc::channel();
+        let engine = Arc::new(PreviewAbort {
+            entered: Mutex::new(entered),
+            aborted: AtomicBool::new(false),
+            saw_preview: AtomicBool::new(false),
+        });
+        let source = audio.clone();
+        let worker = Worker::start(
+            Arc::clone(&engine),
+            Arc::default(),
+            Session::new(&[]),
+            move |from| source.get(from..).unwrap_or_default().to_vec(),
+            |_| {},
+        );
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        let assembly = worker.finish(audio, &[]).unwrap();
+        assert!(engine.saw_preview.load(Ordering::SeqCst));
+        assert_eq!(assembly.text, "final");
     }
 }

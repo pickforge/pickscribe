@@ -62,7 +62,10 @@ impl SpeechLevels {
         self.sorted.insert(at, level);
         self.levels.push(level);
         let len = self.levels.len();
-        let mut recent = self.levels[len.saturating_sub(RECENT_FRAMES)..].to_vec();
+        let window = &self.levels[len.saturating_sub(RECENT_FRAMES)..];
+        let mut recent = [0.0f32; RECENT_FRAMES];
+        let recent = &mut recent[..window.len()];
+        recent.copy_from_slice(window);
         recent.sort_by(f32::total_cmp);
         self.recent_quiet = recent[recent.len() / 10];
         if recent.len() >= 33 {
@@ -112,6 +115,12 @@ impl SpeechLevels {
     /// recording with no contrast is all silence so far.
     pub fn threshold(&self) -> Option<f32> {
         self.above_quiet(12.0)
+    }
+
+    /// Whether a silence floor has been established for this recording. When true and a span
+    /// has no speech, it is confirmed quiet rather than an uncalibrated start.
+    pub fn has_floor(&self) -> bool {
+        self.floor().is_some()
     }
 
     /// The loudness below which audio is left out of what Whisper hears. It is lower than
@@ -166,15 +175,10 @@ impl SpeechLevels {
             return Some((start, end));
         };
         let last = end.div_ceil(FRAME).min(self.levels.len());
-        let mut span: Option<(usize, usize)> = None;
-        let levels = self.levels.iter().enumerate().take(last);
-        for (i, level) in levels.skip(start / FRAME) {
-            if *level >= threshold {
-                span = Some((span.map_or(i, |(from, _)| from), i + 1));
-            }
-        }
-        let (from, to) = span?;
-        Some(((from * FRAME).max(start), (to * FRAME).min(end)))
+        let mut loud = (start / FRAME..last).filter(|frame| self.levels[*frame] >= threshold);
+        let first = loud.next()?;
+        let last = loud.next_back().unwrap_or(first);
+        Some(((first * FRAME).max(start), ((last + 1) * FRAME).min(end)))
     }
 
     /// The speech in samples `start` to `end`, with a little quiet kept around it, or `None`
@@ -553,5 +557,14 @@ mod tests {
         assert!(levels.settled(0));
         // Nothing new was said after the end of what was measured.
         assert!(!levels.settled(levels.measured() - FRAME * 10));
+    }
+
+    #[test]
+    fn a_short_real_word_after_a_pause_is_still_kept() {
+        // 90 ms monosyllabic word ("no") after >1 s pause must not be trimmed.
+        let audio = recording(&[(2.4, true), (1.02, false), (0.09, true), (0.3, false)]);
+        let levels = measure(&audio);
+        let (_, to) = levels.speech(0, audio.len()).unwrap();
+        assert!(seconds(to) >= 3.50, "{}", seconds(to));
     }
 }

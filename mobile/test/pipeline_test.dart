@@ -863,6 +863,97 @@ void main() {
     });
   });
 
+  test('a silent recording does not reach Whisper', () async {
+    model = FakeModel(['Obrigado.']);
+    pipeline.begin(70);
+    stream(70, tone(3, loud: false));
+    final result = await pipeline.finish(70, tone(0.5, loud: false));
+    expect(result['text'], isEmpty);
+    expect(model.calls, isEmpty);
+  });
+
+  test('a short single word surrounded by silence is still transcribed', () async {
+    model = FakeModel(['no']);
+    pipeline.begin(72);
+    stream(72, Float32List.fromList([...tone(0.3, loud: false), ...tone(0.09)]));
+    final result = await pipeline.finish(72, tone(0.81, loud: false));
+    expect(result['text'], 'no');
+    expect(model.calls, hasLength(1));
+  });
+
+  test('intentionally repeated phrases across separate parts are kept', () async {
+    model = FakeModel(['I said no.', 'I said no.']);
+    pipeline.begin(73);
+    stream(73, Float32List.fromList([...tone(7), ...tone(1, loud: false)]));
+    await pumpEventQueue();
+    final result = await pipeline.finish(73, tone(3));
+    expect(result['text'], 'I said no. I said no.');
+  });
+
+  test('streaming warm-up with no dictation frees the model after restAfter', () async {
+    await useStreaming();
+    pipeline = Pipeline(
+      models: models,
+      settings: settings,
+      dictionary: dictionary,
+      history: history,
+      loadLive: (_) async {
+        liveLoads++;
+        return live;
+      },
+      countBigCores: () => 8,
+      restAfter: const Duration(milliseconds: 50),
+    );
+    pipeline.warm();
+    await pumpEventQueue();
+    expect(liveLoads, 1);
+    expect(live.disposed, isFalse);
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+    expect(live.disposed, isTrue);
+  });
+
+  test('cancelling during the first Whisper load still frees the model after restAfter', () async {
+    final loadGate = Completer<Transcriber>();
+    var whisperDisposed = false;
+    pipeline = Pipeline(
+      models: models,
+      settings: settings,
+      dictionary: dictionary,
+      history: history,
+      loadModel: (_) => loadGate.future,
+      countBigCores: () => 8,
+      restAfter: const Duration(milliseconds: 50),
+    );
+    pipeline.begin(74);
+    await pumpEventQueue();
+    // Cancel while the first Whisper load is still pending: `_tidy()` sees `_model == null`.
+    pipeline.cancel();
+    loadGate.complete(_DisposeSpy(['Ok.'], () => whisperDisposed = true));
+    await pumpEventQueue();
+    expect(whisperDisposed, isFalse);
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+    await pumpEventQueue();
+    expect(whisperDisposed, isTrue);
+  });
+
+  test('restNow immediately unloads idle Whisper and streaming models', () async {
+    var whisperDisposed = false;
+    model = _DisposeSpy(['Ok.'], () => whisperDisposed = true);
+    pipeline.begin(71);
+    stream(71, tone(1));
+    await pipeline.finish(71, tone(0.1));
+    pipeline.restNow();
+    await pumpEventQueue();
+    expect(whisperDisposed, isTrue);
+
+    await useStreaming();
+    pipeline.warm();
+    await pumpEventQueue();
+    pipeline.restNow();
+    await pumpEventQueue();
+    expect(live.disposed, isTrue);
+  });
+
   test('the Whisper thread count follows big cores and heat', () {
     expect(whisperThreads(6, bigCores: 8, thermal: 0), 6);
     expect(whisperThreads(6, bigCores: 5, thermal: 0), 5);

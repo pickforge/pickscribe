@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ffi';
 import 'dart:isolate';
 import 'dart:math';
@@ -150,38 +151,72 @@ abstract interface class Transcriber {
   Future<void> dispose();
 }
 
-/// A loaded Whisper model. Calls block for seconds, so each one runs on its own isolate,
-/// and the native context travels between isolates as an address.
+/// A loaded Whisper model. Calls block for seconds, so the model lives on one long-lived
+/// worker isolate that exits when [dispose] frees it, avoiding per-part isolate spawn overhead
+/// and repeated native symbol lookups.
 class Whisper implements Transcriber {
-  Whisper._(this._address);
+  Whisper._(this._address, this._replies, Stream<Object?> messages, this._inbox) {
+    messages.listen(_receive);
+  }
 
   final int _address;
+  final ReceivePort _replies;
+  final SendPort _inbox;
+  final _gone = Completer<void>();
+  Completer<Transcription>? _pending;
+  bool _disposed = false;
+  bool _exited = false;
 
   static Future<Whisper> load(String modelPath) async {
     final supported = _open().lookupFunction<_SupportedNative, _Supported>('ps_supported');
     if (supported() == 0) {
       throw const WhisperException('This phone\'s processor is too old for on-device Whisper.');
     }
-    final address = await Isolate.run(() {
-      final load = _open().lookupFunction<_LoadNative, _LoadNative>('ps_load');
-      final path = modelPath.toNativeUtf8();
-      try {
-        return load(path).address;
-      } finally {
-        malloc.free(path);
+    final replies = ReceivePort();
+    final port = replies.sendPort;
+    final ready = Completer<(int, SendPort)>();
+    final stream = replies.asBroadcastStream();
+    final boot = stream.listen((message) {
+      if (ready.isCompleted) return;
+      switch (message) {
+        case ('loaded', final int address, final SendPort inbox):
+          ready.complete((address, inbox));
+        case ('failed', final String error):
+          ready.completeError(WhisperException(error));
+        case null || [_, _]:
+          ready.completeError(const WhisperException('The Whisper worker stopped.'));
       }
     });
-    if (address == 0) throw WhisperException('Cannot load the model at $modelPath');
-    return Whisper._(address);
+    await Isolate.spawn(
+      _whisperWorker,
+      (port, modelPath),
+      debugName: 'pickscribe-whisper',
+      onExit: port,
+      onError: port,
+    );
+    final (int address, SendPort inbox) loaded;
+    try {
+      loaded = await ready.future;
+    } catch (_) {
+      await boot.cancel();
+      replies.close();
+      rethrow;
+    }
+    await boot.cancel();
+    return Whisper._(loaded.$1, replies, stream, loaded.$2);
   }
 
   /// Stops the transcription in progress, which then throws [WhisperCancelled]. Call
   /// [clearAbort] before the next one.
   @override
-  void abort() => _setAbort(Pointer.fromAddress(_address), 1);
+  void abort() {
+    if (!_disposed) _setAbort(Pointer.fromAddress(_address), 1);
+  }
 
   @override
-  void clearAbort() => _setAbort(Pointer.fromAddress(_address), 0);
+  void clearAbort() {
+    if (!_disposed) _setAbort(Pointer.fromAddress(_address), 0);
+  }
 
   /// Transcribes 16 kHz mono audio. With more than one language, the most likely of them
   /// wins. A beam size of 1 decodes greedily, which is faster. Calls must not overlap, since
@@ -194,51 +229,131 @@ class Whisper implements Transcriber {
     int threads = 6,
     int beamSize = 5,
   }) {
-    final address = _address;
-    return Isolate.run(() {
-      final library = _open();
-      final transcribe = library.lookupFunction<_TranscribeNative, _Transcribe>('ps_transcribe');
-      final freeString = library.lookupFunction<_FreeStringNative, _FreeString>('ps_free_string');
-      final samples = malloc<Float>(pcm.length);
-      final codes = languages.join(',').toNativeUtf8();
-      final glossary = prompt.toNativeUtf8();
-      final outText = malloc<Pointer<Utf8>>();
-      final outLanguage = malloc<Pointer<Utf8>>();
-      try {
-        samples.asTypedList(pcm.length).setAll(0, pcm);
-        final status = transcribe(
-          Pointer.fromAddress(address),
-          samples,
-          pcm.length,
-          codes,
-          glossary,
-          threads,
-          beamSize,
-          outText,
-          outLanguage,
-        );
-        if (status == _cancelled) throw const WhisperCancelled();
-        if (status != 0) throw WhisperException('Transcription failed with code $status');
-        final text = outText.value.toDartString();
-        freeString(outText.value);
-        return Transcription(text.trim(), outLanguage.value.toDartString());
-      } finally {
-        malloc.free(samples);
-        malloc.free(codes);
-        malloc.free(glossary);
-        malloc.free(outText);
-        malloc.free(outLanguage);
-      }
-    });
+    if (_disposed || _exited) {
+      return Future.error(const WhisperException('The Whisper model is closed.'));
+    }
+    final done = _pending = Completer<Transcription>();
+    final audio = TransferableTypedData.fromList([pcm]);
+    _inbox.send(('transcribe', audio, pcm.length, languages.join(','), prompt, threads, beamSize));
+    return done.future;
   }
 
-  /// Runs on its own isolate, because closing the NPU session waits up to a second for the
+  /// Runs on the worker isolate, because closing the NPU session waits up to a second for the
   /// NPU's thread.
   @override
   Future<void> dispose() {
-    final address = _address;
-    return Isolate.run(() {
-      _open().lookupFunction<_UnloadNative, _Unload>('ps_unload')(Pointer.fromAddress(address));
-    });
+    if (_disposed) return _gone.future;
+    _disposed = true;
+    if (!_exited) _inbox.send(('dispose',));
+    _failPending(const WhisperCancelled());
+    return _gone.future;
   }
+
+  void _receive(Object? message) {
+    if (message == null) {
+      _exited = true;
+      _replies.close();
+      _failPending(const WhisperException('The Whisper worker stopped.'));
+      if (!_gone.isCompleted) _gone.complete();
+      return;
+    }
+    switch (message) {
+      case ('result', final String text, final String language):
+        final done = _pending;
+        _pending = null;
+        done?.complete(Transcription(text, language));
+      case ('cancelled',):
+        final done = _pending;
+        _pending = null;
+        done?.completeError(const WhisperCancelled());
+      case ('error', final String error):
+        final done = _pending;
+        _pending = null;
+        done?.completeError(WhisperException(error));
+      case [_, _]:
+        _exited = true;
+        _failPending(const WhisperException('The Whisper worker stopped.'));
+    }
+  }
+
+  void _failPending(Object error) {
+    final done = _pending;
+    _pending = null;
+    if (done != null && !done.isCompleted) done.completeError(error);
+  }
+}
+
+void _whisperWorker((SendPort, String) setup) {
+  final (out, modelPath) = setup;
+  final library = _open();
+  final load = library.lookupFunction<_LoadNative, _LoadNative>('ps_load');
+  final unload = library.lookupFunction<_UnloadNative, _Unload>('ps_unload');
+  final transcribe = library.lookupFunction<_TranscribeNative, _Transcribe>('ps_transcribe');
+  final freeString = library.lookupFunction<_FreeStringNative, _FreeString>('ps_free_string');
+
+  final path = modelPath.toNativeUtf8();
+  final Pointer<Void> model;
+  try {
+    model = load(path);
+  } finally {
+    malloc.free(path);
+  }
+  if (model == nullptr) {
+    out.send(('failed', 'Cannot load the model at $modelPath'));
+    return;
+  }
+
+  final inbox = ReceivePort();
+  out.send(('loaded', model.address, inbox.sendPort));
+  inbox.listen((message) {
+    switch (message) {
+      case (
+        'transcribe',
+        final TransferableTypedData audio,
+        final int length,
+        final String codesText,
+        final String prompt,
+        final int threads,
+        final int beamSize,
+      ):
+        final pcm = audio.materialize().asFloat32List(0, length);
+        final samples = malloc<Float>(length);
+        final codes = codesText.toNativeUtf8();
+        final glossary = prompt.toNativeUtf8();
+        final outText = malloc<Pointer<Utf8>>();
+        final outLanguage = malloc<Pointer<Utf8>>();
+        try {
+          samples.asTypedList(length).setAll(0, pcm);
+          final status = transcribe(
+            model,
+            samples,
+            length,
+            codes,
+            glossary,
+            threads,
+            beamSize,
+            outText,
+            outLanguage,
+          );
+          if (status == _cancelled) {
+            out.send(('cancelled',));
+          } else if (status != 0) {
+            out.send(('error', 'Transcription failed with code $status'));
+          } else {
+            final text = outText.value.toDartString().trim();
+            freeString(outText.value);
+            out.send(('result', text, outLanguage.value.toDartString()));
+          }
+        } finally {
+          malloc.free(samples);
+          malloc.free(codes);
+          malloc.free(glossary);
+          malloc.free(outText);
+          malloc.free(outLanguage);
+        }
+      case ('dispose',):
+        inbox.close();
+        unload(model);
+    }
+  });
 }
