@@ -29,15 +29,13 @@ jobs:
   audit:
     name: Dependency audit
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-
-      - uses: taiki-e/install-action@75a348306ce8f67c0b06fc62c32a8546140ba955 # 2026-07-23
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          tool: cargo-audit
-
-      - name: Audit Cargo.lock against the RustSec advisories
-        run: cargo audit
+          persist-credentials: false
+      - uses: pickforge/.github/actions/dependency-gate@57af730a714b2029a498db92aacc910ce02b3803
 
   check:
     name: Check and build
