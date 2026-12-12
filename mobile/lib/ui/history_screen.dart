@@ -440,7 +440,7 @@ class _UpdateBanner extends StatelessWidget {
       builder: (context) => AlertDialog(
         title: const Text('Allow updates'),
         content: const Text(
-          'Android asks once before PickScribe can install its updates. Turn on '
+          'Android asks once before Lalia can install its updates. Turn on '
           '"Allow from this source", then come back.',
         ),
         actions: [

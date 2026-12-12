@@ -2,7 +2,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:pickscribe/pauses.dart';
+import 'package:pickforge_lalia/pauses.dart';
 
 const rate = 16000;
 

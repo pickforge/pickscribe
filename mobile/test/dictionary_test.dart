@@ -1,7 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:pickscribe/dictionary.dart';
+import 'package:pickforge_lalia/dictionary.dart';
 
 void main() {
   test('parses terms and corrections and skips comments and bad lines', () {

@@ -3,7 +3,7 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:pickscribe/updates.dart';
+import 'package:pickforge_lalia/updates.dart';
 
 class FakeBridge extends UpdateBridge {
   FakeBridge(this.installed);
@@ -36,7 +36,7 @@ void main() {
         'version': '0.3.1',
         'notes': 'ignored',
         'assets': {
-          'pickscribe-x86_64-unknown-linux-gnu.tar.xz': {'size': 9, 'sha256': '0' * 64},
+          'lalia-x86_64-unknown-linux-gnu.tar.xz': {'size': 9, 'sha256': '0' * 64},
           apkAsset: {'size': 456, 'sha256': 'AB' * 32, 'extra': true},
         },
       }),
@@ -44,6 +44,18 @@ void main() {
     expect(release.version, const Version(0, 3, 1));
     expect(release.size, 456);
     expect(release.sha256, 'ab' * 32);
+    expect(release.assetName, apkAsset);
+
+    final fallback = parseManifest(
+      jsonEncode({
+        'version': '0.3.2',
+        'assets': {
+          legacyApkAsset: {'size': 789, 'sha256': 'CD' * 32},
+        },
+      }),
+    );
+    expect(fallback.version, const Version(0, 3, 2));
+    expect(fallback.assetName, legacyApkAsset);
 
     for (final bad in [
       {'version': '0.3.1', 'assets': <String, Object>{}},
@@ -73,7 +85,7 @@ void main() {
   group('against a release server', () {
     late HttpServer server;
     late Directory cache;
-    final apk = utf8.encode('a new PickScribe');
+    final apk = utf8.encode('a new Lalia');
     var manifest = '';
 
     setUp(() async {

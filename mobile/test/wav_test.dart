@@ -1,7 +1,7 @@
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:pickscribe/wav.dart';
+import 'package:pickforge_lalia/wav.dart';
 
 Uint8List _wav({required int bits, required List<int> samples, bool extraChunk = false}) {
   final builder = BytesBuilder();

@@ -1,9 +1,9 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:pickscribe/dictionary.dart';
-import 'package:pickscribe/settings.dart';
-import 'package:pickscribe/storage.dart';
+import 'package:pickforge_lalia/dictionary.dart';
+import 'package:pickforge_lalia/settings.dart';
+import 'package:pickforge_lalia/storage.dart';
 
 void main() {
   late Directory dir;

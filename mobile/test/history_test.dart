@@ -1,7 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:pickscribe/history.dart';
+import 'package:pickforge_lalia/history.dart';
 
 HistoryItem _item(String id, int at, {String text = 'hello'}) => HistoryItem(
   id: id,

@@ -10,12 +10,15 @@ import 'package:flutter/services.dart';
 import 'bridge.dart';
 
 /// Whether this build looks for new versions on GitHub and installs them. A store build sets
-/// `--dart-define=PICKSCRIBE_UPDATES=false`. It must also drop REQUEST_INSTALL_PACKAGES and the
-/// install receiver from AndroidManifest.xml, which a store flavor will do (issue #120).
-const updatesEnabled = bool.fromEnvironment('PICKSCRIBE_UPDATES', defaultValue: true);
+/// `--dart-define=LALIA_UPDATES=false` (or legacy `PICKSCRIBE_UPDATES=false`). It must also
+/// drop REQUEST_INSTALL_PACKAGES and the install receiver from AndroidManifest.xml.
+const updatesEnabled =
+    bool.fromEnvironment('LALIA_UPDATES', defaultValue: true) &&
+    bool.fromEnvironment('PICKSCRIBE_UPDATES', defaultValue: true);
 
-/// The release asset that this app installs.
-const apkAsset = 'pickscribe-android-arm64-v8a.apk';
+/// The primary release asset that this app installs, with a legacy fallback during transition.
+const apkAsset = 'lalia-android-arm64-v8a.apk';
+const legacyApkAsset = 'pickscribe-android-arm64-v8a.apk';
 
 const _releases = 'https://github.com/pickforge/pickscribe/releases';
 
@@ -59,25 +62,33 @@ class Version implements Comparable<Version> {
 /// The Android APK of one release, with the size and SHA-256 that update.json lists for it.
 @immutable
 class Release {
-  const Release(this.version, this.size, this.sha256);
+  const Release(this.version, this.size, this.sha256, {this.assetName = apkAsset});
 
   final Version version;
   final int size;
   final String sha256;
+  final String assetName;
 }
 
 final _sha256 = RegExp(r'^[0-9a-fA-F]{64}$');
 
-/// Reads update.json and ignores fields it does not know. Throws a [FormatException] when it
-/// has no valid version or no valid entry for [apkAsset].
+/// Reads update.json and ignores fields it does not know. Accepts [apkAsset] first and falls
+/// back to [legacyApkAsset] during the rename transition. Throws a [FormatException] when it
+/// has no valid version or no valid Android asset entry.
 Release parseManifest(String text) {
   if (jsonDecode(text) case {
     'version': final String name,
-    'assets': {apkAsset: {'size': final int size, 'sha256': final String hash}},
+    'assets': final Map<String, Object?> assets,
   }) {
     final version = Version.parse(name);
-    if (version != null && size > 0 && size <= 1 << 30 && _sha256.hasMatch(hash)) {
-      return Release(version, size, hash.toLowerCase());
+    if (version != null) {
+      for (final assetName in const [apkAsset, legacyApkAsset]) {
+        if (assets[assetName] case {'size': final int size, 'sha256': final String hash}) {
+          if (size > 0 && size <= 1 << 30 && _sha256.hasMatch(hash)) {
+            return Release(version, size, hash.toLowerCase(), assetName: assetName);
+          }
+        }
+      }
     }
   }
   throw const FormatException('update.json has no valid Android release');
@@ -293,7 +304,7 @@ class Updater extends ChangeNotifier {
 
     await dir.create(recursive: true);
     stopIfCancelled();
-    final apk = File('${dir.path}/pickscribe-${release.version}.apk');
+    final apk = File('${dir.path}/lalia-${release.version}.apk');
     if (await apk.exists()) {
       if (await apk.length() == release.size && await _hashOf(apk) == release.sha256) return apk;
     }
@@ -304,7 +315,7 @@ class Updater extends ChangeNotifier {
     final part = File('${apk.path}.${++_downloads}.part');
     final client = _client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
     try {
-      final url = Uri.parse('$releases/download/v${release.version}/$apkAsset');
+      final url = Uri.parse('$releases/download/v${release.version}/${release.assetName}');
       final response = await (await client.getUrl(url)).close().timeout(_stall);
       if (response.statusCode != HttpStatus.ok) {
         throw HttpException('HTTP ${response.statusCode}', uri: url);

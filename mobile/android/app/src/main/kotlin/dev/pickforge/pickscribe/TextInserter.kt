@@ -50,7 +50,7 @@ object TextInserter {
         }
 
     private fun copy(clipboard: ClipboardManager, text: String) {
-        val clip = ClipData.newPlainText("PickScribe", text)
+        val clip = ClipData.newPlainText("Lalia", text)
         // Asks keyboards to keep the clip out of clipboard history. Android does not enforce it.
         clip.description.extras = PersistableBundle().apply { putBoolean(EXTRA_IS_SENSITIVE, true) }
         clipboard.setPrimaryClip(clip)
