@@ -237,6 +237,7 @@ pub fn command() -> Result<()> {
             _ => bail!("unexpected answer from the daemon: {}", one_line(&reply)),
         };
     }
+    complete_legacy_migration();
     match install(&client()?, &current_binary()?)? {
         Outcome::Updated(version) => println!("Lalia updated to {version}."),
         Outcome::Current => println!("Lalia {current} is up to date."),
@@ -275,7 +276,20 @@ fn writable(dir: &Path) -> bool {
 
 fn current_binary() -> Result<PathBuf> {
     let path = std::env::current_exe().context("cannot find the running binary")?;
-    Ok(strip_deleted(path))
+    Ok(resolve_binary_target(path))
+}
+
+/// Resolves the live binary path to replace. After an in-place replacement or legacy rename
+/// migration, Linux names `/proc/self/exe` as `<path> (deleted)` while `<path>` itself may now
+/// be a symlink (`pickscribe -> lalia`). Follow that symlink so updates always replace `lalia`.
+fn resolve_binary_target(path: PathBuf) -> PathBuf {
+    let stripped = strip_deleted(path);
+    match fs::symlink_metadata(&stripped) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            fs::canonicalize(&stripped).unwrap_or(stripped)
+        }
+        _ => stripped,
+    }
 }
 
 /// After the binary was replaced, Linux names the running one `<path> (deleted)`.
@@ -572,7 +586,7 @@ fn refresh_plugin_in(plugins: &Path, files: &[PathBuf]) -> Result<()> {
 /// switches a legacy non-symlink `pickscribe.service` unit to `lalia.service` with its alias.
 /// Never touches `~/.config/pickscribe` or `~/.local/share/pickscribe`.
 pub fn complete_legacy_migration() {
-    let Ok(exe) = std::env::current_exe() else {
+    let Ok(exe) = current_binary() else {
         return;
     };
     if blocked(&exe).is_some() {
@@ -854,6 +868,24 @@ mod tests {
         assert_eq!(fs::read_link(&pickscribe).unwrap(), PathBuf::from("lalia"));
         // Calling again on the canonical binary is a no-op.
         assert_eq!(migrate_legacy_binary(&lalia).unwrap(), lalia);
+        // After migration, Linux reports the running exe as `<path> (deleted)`. Updating must
+        // resolve through the `pickscribe -> lalia` symlink so `lalia` is replaced, not the alias.
+        let deleted_exe = PathBuf::from(format!("{} (deleted)", pickscribe.display()));
+        let resolved = resolve_binary_target(deleted_exe);
+        assert_eq!(resolved, fs::canonicalize(&lalia).unwrap());
+
+        let staging = Staging::new(&dir).unwrap();
+        let next_bin = staging.path().join("lalia");
+        fs::write(&next_bin, b"lalia-v2-bytes").unwrap();
+        replace(&resolved, &next_bin, staging.path()).unwrap();
+        assert_eq!(fs::read(&lalia).unwrap(), b"lalia-v2-bytes");
+        assert!(
+            fs::symlink_metadata(&pickscribe)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_link(&pickscribe).unwrap(), PathBuf::from("lalia"));
         fs::remove_dir_all(dir).unwrap();
     }
 
