@@ -1,6 +1,6 @@
 # Security policy
 
-PickScribe is a Linux dictation daemon with an Android app in development. The daemon records your microphone while you dictate, transcribes the audio locally with Whisper, optionally cleans the transcript with Claude, and pastes the result into the focused app.
+Pickforge Lalia (formerly PickScribe) is a Linux dictation daemon with an Android app in development. The daemon records your microphone while you dictate, transcribes the audio locally with Whisper, optionally cleans the transcript with Claude, and pastes the result into the focused app.
 
 ## What leaves the machine, and when
 
@@ -13,25 +13,25 @@ PickScribe is a Linux dictation daemon with an Android app in development. The d
 | History | Never | The last `history_limit` dictations, in `~/.local/share/pickscribe/history.jsonl` with mode 600. |
 | API key | Only to the Anthropic API | Read from `~/.config/pickscribe/env` or `ANTHROPIC_API_KEY`. Never logged. |
 | Settings | Never | `~/.config/pickscribe/pickscribe.toml` |
-| Update check | Release builds, at start and every hour | A request to `github.com/pickforge/pickscribe/releases/latest/download/update.json`. GitHub sees your IP address and a `pickscribe/<version>` user agent. No text, audio, or settings go with it. Set `update_check = false` or `PICKSCRIBE_NO_UPDATE_CHECK=1` to stop it. |
+| Update check | Release builds, at start and every hour (or manually via `lalia update --check`) | A request to `github.com/pickforge/pickscribe/releases/latest/download/update.json`. GitHub sees your IP address and a `lalia/<version>` user agent. No text, audio, or settings go with it. Set `update_check = false` or `LALIA_NO_UPDATE_CHECK=1` (legacy `PICKSCRIBE_NO_UPDATE_CHECK=1` also works) to stop automatic checks. |
 
 AI mode opens the HTTPS connection to Anthropic when recording starts, before any text exists. This connection sends no transcript or API key.
 
-PickScribe sends no telemetry or crash reports. Logs contain errors and timings only, never transcripts. History keeps text, never audio; set `history_limit = 0` to keep none.
+Lalia sends no telemetry or crash reports. Logs contain errors and timings only, never transcripts. History keeps text, never audio; set `history_limit = 0` to keep none.
 
 ## Updates
 
-Release builds replace their own binary, and that binary can read the keyboard and the microphone. So an update installs only when the manifest `update.json` has a valid minisign (Ed25519) signature from the Pickforge update key, whose public key is built into PickScribe. The manifest names the version and the SHA-256 of each file. PickScribe never installs an older or equal version, checks the version again just before it installs, and keeps the old binary as `pickscribe.prev`. The update key signs only in the release workflow on a version tag. Builds from source never update themselves.
+Release builds replace their own binary, and that binary can read the keyboard and the microphone. So an update installs only when the manifest `update.json` has a valid minisign (Ed25519) signature from the Pickforge update key, whose public key is built into Lalia. The manifest names the version and the SHA-256 of each file. Lalia never installs an older or equal version, checks the version again just before it installs, and keeps the old binary as `lalia.prev`. The update key signs only in the release workflow on a version tag. Builds from source never update themselves.
 
 The Android app is signed with the Pickforge release key, and Android refuses an update signed with any other key. The app checks the SHA-256 from the manifest before it opens the system installer, which asks you to confirm. It needs the "install unknown apps" permission for that.
 
 ## Local access
 
-- Right Alt is read from `/dev/input`, which needs membership in the `input` group. That group can read every keystroke, so PickScribe tracks held keys to detect Right Alt taps. It stores no keystrokes.
+- Right Alt is read from `/dev/input`, which needs membership in the `input` group. That group can read every keystroke, so Lalia tracks held keys to detect Right Alt taps. It stores no keystrokes.
 - The pasted text stays on the Wayland clipboard until something else replaces it. Clipboard managers, such as Omarchy's clipboard history, keep their own copy.
 - The control socket lives in `$XDG_RUNTIME_DIR`, which only your user can open. Its status stream holds state and timings, never text.
 - The capsule shows the text heard so far while you dictate, in both modes. That text stays in the daemon and on your screen, so a screen share or a screen recording shows it.
-- `pickscribe mcp` lets AI agents you register read and edit the dictionary. It cannot read history or record audio.
+- `lalia mcp` (and legacy `pickscribe mcp`) lets AI agents you register read and edit the dictionary. It cannot read history or record audio.
 - Keep `~/.config/pickscribe/env` at mode `600`. Use a dedicated Anthropic key with a spend limit.
 
 ## Android app
