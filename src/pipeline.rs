@@ -198,7 +198,7 @@ impl Controller {
                     self.client.warm_up();
                 }
                 let dictionary = Dictionary::load().unwrap_or_else(|err| {
-                    eprintln!("pickscribe: {err:#}");
+                    eprintln!("lalia: {err:#}");
                     Dictionary::default()
                 });
                 let captured = recorder.captured();
@@ -223,7 +223,7 @@ impl Controller {
                 })
             }
             Err(err) => {
-                eprintln!("pickscribe: {err:#}");
+                eprintln!("lalia: {err:#}");
                 self.show(UiEvent::Notice("Microphone unavailable".into()));
                 None
             }
@@ -246,7 +246,7 @@ impl Controller {
         // Read again, so a term or a correction added while recording still applies to this
         // dictation.
         let dictionary = Dictionary::load().unwrap_or_else(|err| {
-            eprintln!("pickscribe: {err:#}");
+            eprintln!("lalia: {err:#}");
             dictionary
         });
         let focus = output::Focus::capture();
@@ -283,7 +283,7 @@ impl Controller {
                 transcribe_ms: millis(started.elapsed()),
             }),
             Err(err) => {
-                eprintln!("pickscribe: transcription failed: {err:#}");
+                eprintln!("lalia: transcription failed: {err:#}");
                 Err("Transcription failed")
             }
         }
@@ -331,7 +331,7 @@ impl Controller {
             mode,
         };
         eprintln!(
-            "pickscribe: {audio_ms} ms of audio in {} parts, {transcribe_ms} ms of transcription after the stop, cleanup {} ms, pasted after {} ms",
+            "lalia: {audio_ms} ms of audio in {} parts, {transcribe_ms} ms of transcription after the stop, cleanup {} ms, pasted after {} ms",
             assembly.parts,
             cleanup_ms.unwrap_or(0),
             timings.total_ms
@@ -382,7 +382,7 @@ impl Controller {
         {
             Ok(text) => cleaned_text(dictionary, transcript, &text),
             Err(err) => {
-                eprintln!("pickscribe: cleanup failed: {err:#}");
+                eprintln!("lalia: cleanup failed: {err:#}");
                 let notice = if err.is::<cleanup::Answered>() {
                     "Cleanup answered instead · raw text pasted"
                 } else {
@@ -400,7 +400,7 @@ impl Controller {
         match history::append(item, self.config.history_limit) {
             Ok(()) => true,
             Err(err) => {
-                eprintln!("pickscribe: cannot save history: {err:#}");
+                eprintln!("lalia: cannot save history: {err:#}");
                 false
             }
         }

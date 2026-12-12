@@ -25,7 +25,7 @@ use std::thread;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
 use crate::config::Config;
 use crate::control::Command;
@@ -37,8 +37,9 @@ use crate::update::Updater;
 
 #[derive(Parser)]
 #[command(
+    name = "lalia",
     version,
-    about = "Tap Right Alt, speak, tap again: the text lands in the focused app."
+    about = "Pickforge Lalia: tap Right Alt, speak, tap again — the text lands in the focused app."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -86,7 +87,11 @@ enum Cmd {
         json: bool,
     },
     /// Install the latest release and restart the daemon when no dictation runs.
-    Update,
+    Update {
+        /// Check for a newer signed release without downloading or installing it.
+        #[arg(long)]
+        check: bool,
+    },
     /// Review the AI dictations not reviewed yet for misheard words, now.
     Review,
     /// Run a dictionary server for AI agents over MCP (stdio).
@@ -144,11 +149,29 @@ enum DictAction {
     },
 }
 
+pub(crate) fn invoked_name() -> &'static str {
+    let first = std::env::args_os().next();
+    invoked_name_for(first.as_deref())
+}
+
+fn invoked_name_for(arg0: Option<&std::ffi::OsStr>) -> &'static str {
+    let is_legacy = arg0.is_some_and(|arg| {
+        Path::new(arg)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name == "pickscribe")
+    });
+    if is_legacy { "pickscribe" } else { "lalia" }
+}
+
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    let name = invoked_name();
+    let matches = Cli::command().name(name).get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
+    match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("pickscribe: {err:#}");
+            eprintln!("{name}: {err:#}");
             ExitCode::FAILURE
         }
     }
@@ -164,7 +187,13 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::History { action, json } => history_command(action, json),
         Cmd::Dict { action, json } => dict_command(action, json),
         Cmd::Suggestions { action, json } => suggestions_command(action, json),
-        Cmd::Update => update::command(),
+        Cmd::Update { check } => {
+            if check {
+                update::check_command()
+            } else {
+                update::command()
+            }
+        }
         Cmd::Review => review_now(),
         Cmd::Mcp => mcp::serve(),
         Cmd::Transcribe { path, clean } => transcribe_file(&path, clean),
@@ -334,16 +363,16 @@ fn transcribe_file(path: &Path, clean: bool) -> Result<()> {
     let pcm = read_wav(path)?;
     let started = Instant::now();
     let transcriber = Transcriber::load(&config)?;
-    eprintln!("pickscribe: model loaded in {:?}", started.elapsed());
+    eprintln!("lalia: model loaded in {:?}", started.elapsed());
     let started = Instant::now();
     // The same parts as a live recording, so this checks what dictation does.
     let heard = live::replay(&transcriber, &dictionary.terms(), &pcm)?;
     if !heard.doubtful.is_empty() {
-        eprintln!("pickscribe: unsure about {} words", heard.doubtful.len());
+        eprintln!("lalia: unsure about {} words", heard.doubtful.len());
     }
     let text = dictionary.apply(&heard.text);
     eprintln!(
-        "pickscribe: {:.1} s of audio in {} parts transcribed in {:?}",
+        "lalia: {:.1} s of audio in {} parts transcribed in {:?}",
         pcm.len() as f32 / audio::SAMPLE_RATE as f32,
         heard.parts,
         started.elapsed()
@@ -376,7 +405,7 @@ fn clean_text(config: &Config, dictionary: &Dictionary, text: &str) -> Result<St
         .context("no ANTHROPIC_API_KEY in ~/.config/pickscribe/env or the environment")?;
     let started = Instant::now();
     let text = cleanup::Client::new()?.clean(config, dictionary, &key, text)?;
-    eprintln!("pickscribe: cleaned in {:?}", started.elapsed());
+    eprintln!("lalia: cleaned in {:?}", started.elapsed());
     Ok(dictionary.apply(&text))
 }
 
@@ -396,5 +425,42 @@ fn read_wav(path: &Path) -> Result<Vec<f32>> {
                 .map(|s| s.map(|s| s as f32 / scale))
                 .collect::<Result<_, _>>()?)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn invoked_name_preserves_legacy_pickscribe_alias() {
+        assert_eq!(invoked_name_for(None), "lalia");
+        assert_eq!(invoked_name_for(Some(OsStr::new("lalia"))), "lalia");
+        assert_eq!(
+            invoked_name_for(Some(OsStr::new("/home/user/.local/bin/lalia"))),
+            "lalia"
+        );
+        assert_eq!(
+            invoked_name_for(Some(OsStr::new("pickscribe"))),
+            "pickscribe"
+        );
+        assert_eq!(
+            invoked_name_for(Some(OsStr::new("/home/user/.local/bin/pickscribe"))),
+            "pickscribe"
+        );
+    }
+
+    #[test]
+    fn version_output_matches_invoked_command_name() {
+        let ver = env!("CARGO_PKG_VERSION");
+        assert_eq!(
+            Cli::command().name("lalia").render_version().trim(),
+            format!("lalia {ver}")
+        );
+        assert_eq!(
+            Cli::command().name("pickscribe").render_version().trim(),
+            format!("pickscribe {ver}")
+        );
     }
 }

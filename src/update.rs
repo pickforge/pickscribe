@@ -1,6 +1,6 @@
 //! Self-update for release builds. The daemon reads the signed manifest of the latest GitHub
 //! release at start and every hour, and never downloads a release on its own: the user starts
-//! an update with `pickscribe update` or the bar widget. Requests carry only a user agent,
+//! an update with `lalia update` or the bar widget. Requests carry only a user agent,
 //! never text, audio, or settings.
 
 use std::collections::HashMap;
@@ -31,10 +31,10 @@ const SIGNATURE_URL: &str =
 const DOWNLOAD_URL: &str = "https://github.com/pickforge/pickscribe/releases/download";
 /// Release CI signs `update.json` with the matching secret key.
 const PUBLIC_KEY: &str = "RWSRmtBvYkZmFJvRqSVURXOJbeH8FGSyIULZ3mftkTt7AkFRVWVjMwDA";
-const ASSET: &str = "pickscribe-x86_64-unknown-linux-gnu.tar.xz";
+const ASSET: &str = "lalia-x86_64-unknown-linux-gnu.tar.xz";
 /// The one top folder of the release tarball.
-const TOP: &str = "pickscribe-x86_64-unknown-linux-gnu";
-const BINARY: &str = "pickscribe";
+const TOP: &str = "lalia-x86_64-unknown-linux-gnu";
+const BINARY: &str = "lalia";
 
 const CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -47,19 +47,23 @@ const MAX_ASSET_BYTES: u64 = 512 * 1024 * 1024;
 /// the new binary. It is `EX_TEMPFAIL`, which no other path of the daemon uses.
 pub const RESTART_EXIT_CODE: i32 = 75;
 
-pub const NO_CHECK_VAR: &str = "PICKSCRIBE_NO_UPDATE_CHECK";
+pub const NO_CHECK_VAR: &str = "LALIA_NO_UPDATE_CHECK";
+const LEGACY_NO_CHECK_VAR: &str = "PICKSCRIBE_NO_UPDATE_CHECK";
 const FROM_SOURCE: &str = "built from source: run scripts/install.sh --from-source";
 
-/// CI sets `PICKSCRIBE_RELEASE=1` for release binaries. Any other binary was built from source
-/// and never replaces itself.
+/// CI sets `LALIA_RELEASE=1` (or legacy `PICKSCRIBE_RELEASE=1`) for release binaries. Any other
+/// binary was built from source and never replaces itself.
 fn release_build() -> bool {
-    option_env!("PICKSCRIBE_RELEASE") == Some("1")
+    option_env!("LALIA_RELEASE") == Some("1") || option_env!("PICKSCRIBE_RELEASE") == Some("1")
 }
 
 /// Whether the daemon checks for updates: only in release builds, and not when
-/// `update_check = false` or `PICKSCRIBE_NO_UPDATE_CHECK` is set to anything but `0` or nothing.
+/// `update_check = false` or `LALIA_NO_UPDATE_CHECK` / `PICKSCRIBE_NO_UPDATE_CHECK` is set to
+/// anything but `0` or nothing.
 pub fn checks_enabled(config: &Config) -> bool {
-    let opted_out = std::env::var_os(NO_CHECK_VAR).is_some_and(|v| !v.is_empty() && v != "0");
+    let opted_out = [NO_CHECK_VAR, LEGACY_NO_CHECK_VAR]
+        .into_iter()
+        .any(|var| std::env::var_os(var).is_some_and(|v| !v.is_empty() && v != "0"));
     release_build() && config.update_check && !opted_out
 }
 
@@ -114,7 +118,7 @@ impl Updater {
         std::thread::spawn(move || {
             let client = match client() {
                 Ok(client) => client,
-                Err(err) => return eprintln!("pickscribe: update check unavailable: {err:#}"),
+                Err(err) => return eprintln!("lalia: update check unavailable: {err:#}"),
             };
             while !updater.restart.load(Ordering::SeqCst) {
                 updater.check(&client);
@@ -126,7 +130,7 @@ impl Updater {
     fn check(&self, client: &reqwest::blocking::Client) {
         let found = match latest(client) {
             Ok(found) => found,
-            Err(err) => return eprintln!("pickscribe: update check failed: {err:#}"),
+            Err(err) => return eprintln!("lalia: update check failed: {err:#}"),
         };
         // An update that is installing or installed owns the status.
         let Ok(installed) = self.installed.try_lock() else {
@@ -143,11 +147,11 @@ impl Updater {
         if self.hub.set_update(update.clone())
             && let Some(update) = update
         {
-            eprintln!("pickscribe: version {} is available", update.version);
+            eprintln!("lalia: version {} is available", update.version);
         }
     }
 
-    /// Installs the latest release for a `pickscribe update` client, answers it with one line,
+    /// Installs the latest release for a `lalia update` client, answers it with one line,
     /// and then asks the recorder to restart while idle.
     pub fn serve(&self, mut stream: UnixStream) {
         let result = self.install();
@@ -178,7 +182,7 @@ impl Updater {
             self.hub.set_update(None);
         }
         if let Outcome::Updated(version) = &outcome {
-            eprintln!("pickscribe: installed version {version}");
+            eprintln!("lalia: installed version {version}");
             *installed = Some(version.clone());
             self.hub.set_update(Some(Update {
                 version: version.to_string(),
@@ -193,23 +197,37 @@ impl Updater {
 /// Ends the daemon so systemd starts the new binary. `_exit` skips the C++ and GPU teardown
 /// at exit, which could race the overlay thread; the kernel releases the socket lock.
 pub fn restart_now() -> ! {
-    eprintln!("pickscribe: restarting to finish the update");
+    eprintln!("lalia: restarting to finish the update");
     // SAFETY: `_exit` takes no pointers and only ends the process.
     unsafe { libc::_exit(RESTART_EXIT_CODE) }
 }
 
-/// `pickscribe update`: asks the running daemon to update, or updates this binary when no
+/// `lalia update --check`: verifies the signed release manifest and prints whether a newer
+/// version is available without downloading or installing anything.
+pub fn check_command() -> Result<()> {
+    let current = env!("CARGO_PKG_VERSION");
+    match latest(&client()?)? {
+        Some(release) => println!(
+            "Lalia {} is available (installed: {current}).",
+            release.version
+        ),
+        None => println!("Lalia {current} is up to date."),
+    }
+    Ok(())
+}
+
+/// `lalia update`: asks the running daemon to update, or updates this binary when no
 /// daemon runs.
 pub fn command() -> Result<()> {
     let current = env!("CARGO_PKG_VERSION");
     if let Some(reply) = control::request_update()? {
         return match reply.split_once(' ').unwrap_or((reply.as_str(), "")) {
             ("updated", version) => {
-                println!("PickScribe {version} is installed. It restarts when no dictation runs.");
+                println!("Lalia {version} is installed. It restarts when no dictation runs.");
                 Ok(())
             }
             ("current", _) => {
-                println!("PickScribe is up to date.");
+                println!("Lalia is up to date.");
                 Ok(())
             }
             ("error", message) => bail!("{message}"),
@@ -217,8 +235,8 @@ pub fn command() -> Result<()> {
         };
     }
     match install(&client()?, &current_binary()?)? {
-        Outcome::Updated(version) => println!("PickScribe updated to {version}."),
-        Outcome::Current => println!("PickScribe {current} is up to date."),
+        Outcome::Updated(version) => println!("Lalia updated to {version}."),
+        Outcome::Current => println!("Lalia {current} is up to date."),
     }
     Ok(())
 }
@@ -240,7 +258,7 @@ fn blocked(binary: &Path) -> Option<String> {
 }
 
 fn writable(dir: &Path) -> bool {
-    let probe = dir.join(format!(".pickscribe-write-check-{}", std::process::id()));
+    let probe = dir.join(format!(".lalia-write-check-{}", std::process::id()));
     let created = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -267,7 +285,7 @@ fn strip_deleted(path: PathBuf) -> PathBuf {
 
 fn client() -> Result<reqwest::blocking::Client> {
     Ok(reqwest::blocking::Client::builder()
-        .user_agent(concat!("pickscribe/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("lalia/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(15))
         .build()?)
 }
@@ -375,7 +393,7 @@ fn install(client: &reqwest::blocking::Client, binary: &Path) -> Result<Outcome>
     check_runs(&extracted.binary, &release.version)?;
     replace(binary, &extracted.binary, staging.path())?;
     if let Err(err) = refresh_plugin(&extracted.plugin) {
-        eprintln!("pickscribe: cannot refresh the Omarchy widget: {err:#}");
+        eprintln!("lalia: cannot refresh the Omarchy widget: {err:#}");
     }
     Ok(Outcome::Updated(release.version))
 }
@@ -385,7 +403,7 @@ struct Staging(PathBuf);
 
 impl Staging {
     fn new(dir: &Path) -> Result<Self> {
-        let path = dir.join(format!(".pickscribe-update-{}", std::process::id()));
+        let path = dir.join(format!(".lalia-update-{}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::DirBuilder::new()
             .mode(0o700)
@@ -445,7 +463,7 @@ fn extract(tarball: &[u8], dir: &Path) -> Result<Extracted> {
             plugin.push(target);
         }
     }
-    let binary = binary.context("the tarball has no pickscribe binary")?;
+    let binary = binary.context("the tarball has no lalia binary")?;
     Ok(Extracted { binary, plugin })
 }
 
@@ -489,7 +507,10 @@ fn check_runs(binary: &Path, version: &Version) -> Result<()> {
         }
     };
     let printed = String::from_utf8_lossy(&output.stdout);
-    if !output.status.success() || printed.trim() != format!("pickscribe {version}") {
+    let trimmed = printed.trim();
+    if !output.status.success()
+        || (trimmed != format!("lalia {version}") && trimmed != format!("pickscribe {version}"))
+    {
         bail!("the new binary does not start on this system");
     }
     Ok(())
@@ -513,17 +534,20 @@ fn replace(binary: &Path, new: &Path, staging: &Path) -> Result<()> {
 
 /// Copies the widget files only when the widget is installed. The shell reloads them itself.
 fn refresh_plugin(files: &[PathBuf]) -> Result<()> {
-    let dir = config::config_dir()
+    let plugins = config::config_dir()
         .with_file_name("omarchy")
-        .join("plugins/pickforge.pickscribe");
-    if !dir.is_dir() {
-        return Ok(());
-    }
-    for file in files {
-        let name = file.file_name().context("widget file has no name")?;
-        let temp = dir.join(format!(".{}.tmp", name.to_string_lossy()));
-        fs::copy(file, &temp)?;
-        fs::rename(&temp, dir.join(name))?;
+        .join("plugins");
+    for plugin_id in ["pickforge.lalia", "pickforge.pickscribe"] {
+        let dir = plugins.join(plugin_id);
+        if !dir.is_dir() {
+            continue;
+        }
+        for file in files {
+            let name = file.file_name().context("widget file has no name")?;
+            let temp = dir.join(format!(".{}.tmp", name.to_string_lossy()));
+            fs::copy(file, &temp)?;
+            fs::rename(&temp, dir.join(name))?;
+        }
     }
     Ok(())
 }
@@ -548,8 +572,8 @@ mod tests {
     }
 
     const MANIFEST: &str = r#"{"version":"0.3.1","notes":"ignored","assets":{
-        "pickscribe-x86_64-unknown-linux-gnu.tar.xz":{"size":123,"sha256":"ab","extra":1},
-        "pickscribe-android-arm64-v8a.apk":{"size":456,"sha256":"cd"}}}"#;
+        "lalia-x86_64-unknown-linux-gnu.tar.xz":{"size":123,"sha256":"ab","extra":1},
+        "lalia-android-arm64-v8a.apk":{"size":456,"sha256":"cd"}}}"#;
 
     #[test]
     fn manifest_offers_the_linux_build_of_a_newer_version_only() {
@@ -648,34 +672,26 @@ mod tests {
         use tar::EntryType::{Directory, Regular};
         let dir = scratch("good");
         let bytes = tarball(&[
-            ("pickscribe-x86_64-unknown-linux-gnu/", Directory, b""),
+            ("lalia-x86_64-unknown-linux-gnu/", Directory, b""),
+            ("lalia-x86_64-unknown-linux-gnu/lalia", Regular, b"bin"),
             (
-                "pickscribe-x86_64-unknown-linux-gnu/pickscribe",
-                Regular,
-                b"bin",
-            ),
-            (
-                "pickscribe-x86_64-unknown-linux-gnu/pickscribe.service",
+                "lalia-x86_64-unknown-linux-gnu/lalia.service",
                 Regular,
                 b"unit",
             ),
             (
-                "pickscribe-x86_64-unknown-linux-gnu/README.md",
+                "lalia-x86_64-unknown-linux-gnu/README.md",
                 Regular,
                 b"later",
             ),
+            ("lalia-x86_64-unknown-linux-gnu/omarchy/", Directory, b""),
             (
-                "pickscribe-x86_64-unknown-linux-gnu/omarchy/",
-                Directory,
-                b"",
-            ),
-            (
-                "pickscribe-x86_64-unknown-linux-gnu/omarchy/Panel.qml",
+                "lalia-x86_64-unknown-linux-gnu/omarchy/Panel.qml",
                 Regular,
                 b"qml",
             ),
             (
-                "pickscribe-x86_64-unknown-linux-gnu/omarchy/manifest.json",
+                "lalia-x86_64-unknown-linux-gnu/omarchy/manifest.json",
                 Regular,
                 b"{}",
             ),
@@ -688,7 +704,7 @@ mod tests {
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         names.sort();
-        assert_eq!(names, ["Panel.qml", "manifest.json", "pickscribe"]);
+        assert_eq!(names, ["Panel.qml", "lalia", "manifest.json"]);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -697,27 +713,19 @@ mod tests {
         use tar::EntryType::{Regular, Symlink};
         let dir = scratch("bad");
         for (path, kind) in [
-            ("../pickscribe", Regular),
-            ("/tmp/pickscribe", Regular),
-            ("pickscribe-x86_64-unknown-linux-gnu/../pickscribe", Regular),
-            ("other/pickscribe", Regular),
-            ("pickscribe", Regular),
-            ("pickscribe-x86_64-unknown-linux-gnu/pickscribe", Symlink),
+            ("../lalia", Regular),
+            ("/tmp/lalia", Regular),
+            ("lalia-x86_64-unknown-linux-gnu/../lalia", Regular),
+            ("other/lalia", Regular),
+            ("lalia", Regular),
+            ("lalia-x86_64-unknown-linux-gnu/lalia", Symlink),
         ] {
             let bytes = tarball(&[(path, kind, b"x")]);
             assert!(extract(&bytes, &dir).is_err(), "{path} was accepted");
         }
         let twice = tarball(&[
-            (
-                "pickscribe-x86_64-unknown-linux-gnu/pickscribe",
-                Regular,
-                b"a",
-            ),
-            (
-                "pickscribe-x86_64-unknown-linux-gnu/pickscribe",
-                Regular,
-                b"b",
-            ),
+            ("lalia-x86_64-unknown-linux-gnu/lalia", Regular, b"a"),
+            ("lalia-x86_64-unknown-linux-gnu/lalia", Regular, b"b"),
         ]);
         assert!(extract(&twice, &dir).is_err());
         fs::remove_dir_all(dir).unwrap();

@@ -11,7 +11,7 @@ use crate::control;
 use crate::dictionary::{Dictionary, Entry};
 
 const INSTRUCTIONS: &str = "\
-The user often dictates messages with PickScribe, so names and terms can arrive misheard. When a \
+The user often dictates messages with Pickforge Lalia (Lalia), so names and terms can arrive misheard. When a \
 word in the user's message looks like a speech recognition error, such as an unknown project or \
 product name that sounds like a known one, ask the user what they meant before relying on it. \
 After the user confirms, call add_correction with the misheard and the meant spelling. Use \
@@ -48,7 +48,7 @@ fn handle(message: &Value) -> Option<Value> {
             // Echo the client's version; this server uses nothing version specific.
             "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
             "capabilities": { "tools": {} },
-            "serverInfo": { "name": "pickscribe", "version": env!("CARGO_PKG_VERSION") },
+            "serverInfo": { "name": crate::invoked_name(), "version": env!("CARGO_PKG_VERSION") },
             "instructions": INSTRUCTIONS,
         }),
         "ping" => json!({}),
@@ -69,7 +69,7 @@ fn tools() -> Value {
     json!([
         {
             "name": "add_correction",
-            "description": "Teach PickScribe that speech recognition writes `heard` when the user says `meant`. Future dictations replace it. Call only after the user confirms the right word.",
+            "description": "Teach Lalia that speech recognition writes `heard` when the user says `meant`. Future dictations replace it. Call only after the user confirms the right word.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -81,7 +81,7 @@ fn tools() -> Value {
         },
         {
             "name": "add_term",
-            "description": "Add a name or term that PickScribe should always spell exactly as given.",
+            "description": "Add a name or term that Lalia should always spell exactly as given.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "term": text },
@@ -99,7 +99,7 @@ fn tools() -> Value {
         },
         {
             "name": "list_dictionary",
-            "description": "List the PickScribe dictionary: terms, and corrections as heard -> meant.",
+            "description": "List the Lalia dictionary: terms, and corrections as heard -> meant.",
             "inputSchema": { "type": "object", "properties": {} },
         },
     ])
@@ -187,7 +187,7 @@ mod tests {
     fn initialize_echoes_the_protocol_version() {
         let reply = handle(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}})).unwrap();
         assert_eq!(reply["result"]["protocolVersion"], "2025-11-25");
-        assert_eq!(reply["result"]["serverInfo"]["name"], "pickscribe");
+        assert_eq!(reply["result"]["serverInfo"]["name"], "lalia");
     }
 
     #[test]

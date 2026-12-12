@@ -94,7 +94,7 @@ impl Dictionary {
         let original = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::from(
-                "# PickScribe dictionary: one term per line, or \"heard -> meant\" for a correction.\n",
+                "# Lalia dictionary: one term per line, or \"heard -> meant\" for a correction.\n",
             ),
             Err(err) => return Err(err).context("cannot read dictionary"),
         };

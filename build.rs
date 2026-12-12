@@ -3,10 +3,19 @@
 use std::process::Command;
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=LALIA_COMMIT");
     println!("cargo:rerun-if-env-changed=PICKSCRIBE_COMMIT");
-    let commit = std::env::var("PICKSCRIBE_COMMIT").ok().or_else(git_commit);
+    let commit = std::env::var("LALIA_COMMIT")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            std::env::var("PICKSCRIBE_COMMIT")
+                .ok()
+                .filter(|v| !v.is_empty())
+        })
+        .or_else(git_commit);
     println!(
-        "cargo:rustc-env=PICKSCRIBE_COMMIT={}",
+        "cargo:rustc-env=LALIA_COMMIT={}",
         commit.as_deref().unwrap_or("unknown")
     );
 }

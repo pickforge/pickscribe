@@ -1,0 +1,17 @@
+[Unit]
+Description=Pickforge Lalia dictation daemon
+Documentation=https://github.com/pickforge/pickscribe
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=@BIN@
+Restart=on-failure
+RestartSec=5
+# The daemon exits with 75 after it installs an update, so systemd starts the new binary.
+RestartForceExitStatus=75
+SuccessExitStatus=75
+
+[Install]
+WantedBy=graphical-session.target
+Alias=pickscribe.service

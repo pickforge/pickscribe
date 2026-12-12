@@ -55,17 +55,28 @@ impl Command {
 
 fn socket_path() -> Result<PathBuf> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?;
-    Ok(PathBuf::from(runtime).join("pickscribe.sock"))
+    Ok(PathBuf::from(runtime).join("lalia.sock"))
+}
+
+fn legacy_socket_path() -> Option<PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(|runtime| PathBuf::from(runtime).join("pickscribe.sock"))
 }
 
 fn connect() -> Result<UnixStream> {
     let path = socket_path()?;
-    UnixStream::connect(&path).with_context(|| {
-        format!(
-            "PickScribe is not running (no socket at {})",
-            path.display()
-        )
-    })
+    match UnixStream::connect(&path) {
+        Ok(stream) => Ok(stream),
+        Err(primary) => {
+            if let Some(legacy) = legacy_socket_path()
+                && let Ok(stream) = UnixStream::connect(&legacy)
+            {
+                return Ok(stream);
+            }
+            Err(primary)
+                .with_context(|| format!("Lalia is not running (no socket at {})", path.display()))
+        }
+    }
 }
 
 /// Sends one command to the running daemon.
@@ -128,6 +139,11 @@ pub fn watch(once: bool) -> Result<()> {
 /// Binds the control socket and forwards each command it receives. Fails when another
 /// daemon already owns the socket.
 pub fn listen(commands: Sender<Command>, hub: Arc<Hub>, updater: Arc<Updater>) -> Result<File> {
+    if let Some(legacy) = legacy_socket_path()
+        && UnixStream::connect(&legacy).is_ok()
+    {
+        bail!("Lalia is already running");
+    }
     let path = socket_path()?;
     let (listener, lock) = bind(&path)?;
     thread::spawn(move || {
@@ -144,9 +160,9 @@ fn bind(path: &Path) -> Result<(UnixListener, File)> {
         .mode(0o600)
         .open(path.with_extension("lock"))?;
     lock.try_lock()
-        .context("PickScribe is already running or its lock is unavailable")?;
+        .context("Lalia is already running or its lock is unavailable")?;
     if UnixStream::connect(path).is_ok() {
-        bail!("PickScribe is already running");
+        bail!("Lalia is already running");
     }
     let _ = std::fs::remove_file(path);
     let listener =

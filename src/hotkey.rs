@@ -183,7 +183,7 @@ fn scan_devices(state: &WatchState, cache: &mut ScanCache) {
             Ok(device) if has_right_alt(&device) => OpenOutcome::Watch(device),
             Ok(_) => OpenOutcome::Skip,
             Err(err) => {
-                eprintln!("pickscribe: cannot read {}: {err}", path.display());
+                eprintln!("lalia: cannot read {}: {err}", path.display());
                 // With inotify, udev may grant group access right after creation (IN_ATTRIB),
                 // so retry denied paths on the next real /dev/input change.
                 if retry_denied && err.kind() == std::io::ErrorKind::PermissionDenied {
@@ -630,10 +630,8 @@ mod tests {
             use std::sync::atomic::{AtomicU64, Ordering};
             static NEXT: AtomicU64 = AtomicU64::new(0);
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "pickscribe-hotkey-{tag}-{}-{id}",
-                std::process::id()
-            ));
+            let path = std::env::temp_dir()
+                .join(format!("lalia-hotkey-{tag}-{}-{id}", std::process::id()));
             std::fs::create_dir_all(&path).unwrap();
             Self(path)
         }
