@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/branding/pickscribe-lockup-horizontal.svg" alt="PickScribe" width="560">
+  <img src="assets/branding/pickscribe-hero-art.png" alt="PickScribe" width="760">
 </p>
 
 # PickScribe
