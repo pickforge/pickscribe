@@ -17,8 +17,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  TARGET: pickscribe-x86_64-unknown-linux-gnu
-  APK: pickscribe-android-arm64-v8a.apk
+  TARGET: lalia-x86_64-unknown-linux-gnu
+  LEGACY_TARGET: pickscribe-x86_64-unknown-linux-gnu
+  APK: lalia-android-arm64-v8a.apk
+  LEGACY_APK: pickscribe-android-arm64-v8a.apk
   # SHA-256 of the Pickforge Android release certificate.
   RELEASE_CERT: 02c5173292d1c492932c77c18525f6acd20a6f8ac46d5fe149904b8e9d857bb7
 
@@ -62,24 +64,31 @@ jobs:
 
       - name: Build
         env:
-          PICKSCRIBE_RELEASE: '1'
+          LALIA_RELEASE: '1'
           # Without this, whisper.cpp builds for the runner's CPU and may crash on older ones.
           # OFF builds for AVX2, FMA, and F16C instead.
           GGML_NATIVE: 'OFF'
-        run: PICKSCRIBE_COMMIT=${GITHUB_SHA::7} cargo build --release --locked
+        run: LALIA_COMMIT=${GITHUB_SHA::7} cargo build --release --locked
 
       - name: Package
         run: |
-          mkdir -p "dist/$TARGET/omarchy"
-          install -m 755 target/release/pickscribe "dist/$TARGET/"
-          install -m 644 packaging/pickscribe.service "dist/$TARGET/"
+          mkdir -p "dist/$TARGET/omarchy" "dist/$LEGACY_TARGET/omarchy"
+          install -m 755 target/release/lalia "dist/$TARGET/"
+          install -m 644 packaging/lalia.service "dist/$TARGET/"
           install -m 644 omarchy/manifest.json omarchy/Panel.qml "dist/$TARGET/omarchy/"
           tar -C dist --owner=0 --group=0 --numeric-owner -cJf "$TARGET.tar.xz" "$TARGET"
+          # Transition archive so installed v0.3.x pickscribe daemons self-update into Lalia.
+          install -m 755 target/release/lalia "dist/$LEGACY_TARGET/pickscribe"
+          install -m 644 packaging/lalia.service "dist/$LEGACY_TARGET/"
+          install -m 644 omarchy/manifest.json omarchy/Panel.qml "dist/$LEGACY_TARGET/omarchy/"
+          tar -C dist --owner=0 --group=0 --numeric-owner -cJf "$LEGACY_TARGET.tar.xz" "$LEGACY_TARGET"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux
-          path: ${{ env.TARGET }}.tar.xz
+          path: |
+            ${{ env.TARGET }}.tar.xz
+            ${{ env.LEGACY_TARGET }}.tar.xz
           if-no-files-found: error
 
   android:
@@ -138,6 +147,7 @@ jobs:
           flutter build apk --release --target-platform android-arm64
           rm -f "$PICKSCRIBE_KEYSTORE"
           cp build/app/outputs/flutter-apk/app-release.apk "$GITHUB_WORKSPACE/$APK"
+          cp build/app/outputs/flutter-apk/app-release.apk "$GITHUB_WORKSPACE/$LEGACY_APK"
 
       - name: Check the signature and the NPU library
         run: |
@@ -151,7 +161,9 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android
-          path: ${{ env.APK }}
+          path: |
+            ${{ env.APK }}
+            ${{ env.LEGACY_APK }}
           if-no-files-found: error
 
   draft:
@@ -178,14 +190,19 @@ jobs:
           [ -n "$PICKSCRIBE_UPDATE_KEY" ] || { echo "PICKSCRIBE_UPDATE_KEY is not set"; exit 1; }
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends minisign >/dev/null
-          for file in "$TARGET.tar.xz" "$APK"; do
+          for file in "$TARGET.tar.xz" "$LEGACY_TARGET.tar.xz" "$APK" "$LEGACY_APK"; do
             sha256sum "$file" > "$file.sha256"
           done
-          sha256sum "$TARGET.tar.xz" "$APK" > sha256.sum
+          sha256sum "$TARGET.tar.xz" "$LEGACY_TARGET.tar.xz" "$APK" "$LEGACY_APK" > sha256.sum
           python3 - <<'PY'
           import hashlib, json, os
           assets = {}
-          for name in (os.environ["TARGET"] + ".tar.xz", os.environ["APK"]):
+          for name in (
+              os.environ["TARGET"] + ".tar.xz",
+              os.environ["LEGACY_TARGET"] + ".tar.xz",
+              os.environ["APK"],
+              os.environ["LEGACY_APK"],
+          ):
               data = open(name, "rb").read()
               assets[name] = {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
           with open("update.json", "w") as out:
@@ -194,7 +211,7 @@ jobs:
           PY
           key="$RUNNER_TEMP/update.key"
           (umask 077; printf '%s\n' "$PICKSCRIBE_UPDATE_KEY" > "$key")
-          minisign -S -s "$key" -m update.json -t "pickscribe $VERSION"
+          minisign -S -s "$key" -m update.json -t "lalia $VERSION"
           rm -f "$key"
           minisign -V -P RWSRmtBvYkZmFJvRqSVURXOJbeH8FGSyIULZ3mftkTt7AkFRVWVjMwDA -m update.json
           ls -l
@@ -206,7 +223,7 @@ jobs:
         run: |
           tag=$GITHUB_REF_NAME
           if ! gh release view "$tag" >/dev/null 2>&1; then
-            gh release create "$tag" --draft --verify-tag --title "PickScribe v$VERSION" \
+            gh release create "$tag" --draft --verify-tag --title "Pickforge Lalia v$VERSION" \
               --notes-file docs/releases/UNRELEASED.md
           fi
           [ "$(gh release view "$tag" --json isDraft -q .isDraft)" = true ] \
