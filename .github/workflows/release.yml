@@ -77,10 +77,12 @@ jobs:
           install -m 644 packaging/lalia.service "dist/$TARGET/"
           install -m 644 omarchy/manifest.json omarchy/Panel.qml "dist/$TARGET/omarchy/"
           tar -C dist --owner=0 --group=0 --numeric-owner -cJf "$TARGET.tar.xz" "$TARGET"
-          # Transition archive so installed v0.3.x pickscribe daemons self-update into Lalia.
+          # Transition archive so installed v0.3.x pickscribe daemons self-update into Lalia
+          # while preserving existing Omarchy `pickforge.pickscribe` bar placements.
           install -m 755 target/release/lalia "dist/$LEGACY_TARGET/pickscribe"
           install -m 644 packaging/lalia.service "dist/$LEGACY_TARGET/"
-          install -m 644 omarchy/manifest.json omarchy/Panel.qml "dist/$LEGACY_TARGET/omarchy/"
+          sed 's/pickforge\.lalia/pickforge.pickscribe/g' omarchy/manifest.json > "dist/$LEGACY_TARGET/omarchy/manifest.json"
+          sed 's/pickforge\.lalia/pickforge.pickscribe/g' omarchy/Panel.qml > "dist/$LEGACY_TARGET/omarchy/Panel.qml"
           tar -C dist --owner=0 --group=0 --numeric-owner -cJf "$LEGACY_TARGET.tar.xz" "$LEGACY_TARGET"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

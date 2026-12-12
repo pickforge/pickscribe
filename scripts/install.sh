@@ -67,26 +67,44 @@ main() {
     [ "$(uname -sm)" = "Linux x86_64" ] || die "release builds are for x86_64 Linux; use --from-source"
     grep -qw avx2 /proc/cpuinfo || die "release builds need a CPU with AVX2; use --from-source"
     need tar xz
+    if command -v minisign >/dev/null 2>&1; then
+      verify_tool=minisign
+    elif command -v rsign >/dev/null 2>&1; then
+      verify_tool=rsign
+    else
+      die "missing minisign (required to verify release signatures); install minisign or use --from-source"
+    fi
     if [ -n "$version" ]; then
       base=$repo_url/releases/download/v${version#v}
     else
       base=$repo_url/releases/latest/download
     fi
     echo "lalia: downloading ${version:-the latest release}"
-    curl -fsSL -o "$work/$target_name.tar.xz" "$base/$target_name.tar.xz"
-    curl -fsSL -o "$work/$target_name.tar.xz.sha256" "$base/$target_name.tar.xz.sha256"
-    expected=$(cut -d' ' -f1 "$work/$target_name.tar.xz.sha256")
-    printf '%s  %s\n' "$expected" "$work/$target_name.tar.xz" | sha256sum --check --quiet - \
-      || die "the download does not match its SHA-256"
-    # Verify the signed release manifest with minisign when available.
-    if command -v minisign >/dev/null 2>&1; then
-      curl -fsSL -o "$work/update.json" "$base/update.json"
-      curl -fsSL -o "$work/update.json.minisig" "$base/update.json.minisig"
+    curl -fsSL -o "$work/update.json" "$base/update.json"
+    curl -fsSL -o "$work/update.json.minisig" "$base/update.json.minisig"
+    if [ "$verify_tool" = minisign ]; then
       minisign -Vm "$work/update.json" -P "$update_pubkey" >/dev/null 2>&1 \
         || die "the release manifest signature does not match"
-      grep -Fq "$expected" "$work/update.json" \
-        || die "the archive SHA-256 is not listed in the signed release manifest"
+    else
+      rsign verify "$work/update.json" -x "$work/update.json.minisig" -P "$update_pubkey" >/dev/null 2>&1 \
+        || die "the release manifest signature does not match"
     fi
+    expected=$(awk -v asset="\"$target_name.tar.xz\"" '
+      index($0, asset) { in_asset = 1; next }
+      in_asset && match($0, /"sha256"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]+"/) {
+        val = substr($0, RSTART, RLENGTH)
+        sub(/.*"sha256"[[:space:]]*:[[:space:]]*"/, "", val)
+        sub(/"$/, "", val)
+        print val
+        exit
+      }
+      in_asset && /\}/ { in_asset = 0 }
+    ' "$work/update.json")
+    [ "${#expected}" -eq 64 ] \
+      || die "the signed release manifest has no SHA-256 for $target_name.tar.xz"
+    curl -fsSL -o "$work/$target_name.tar.xz" "$base/$target_name.tar.xz"
+    printf '%s  %s\n' "$expected" "$work/$target_name.tar.xz" | sha256sum --check --quiet - \
+      || die "the download does not match the signed SHA-256"
     tar -xJf "$work/$target_name.tar.xz" -C "$work"
     src=$work/$target_name
     [ -x "$src/lalia" ] || die "the release archive has no lalia binary"
@@ -125,11 +143,17 @@ main() {
   sed "s|@BIN@|$bin_dir/lalia|" "$src/lalia.service" > "$unit_dir/lalia.service"
 
   # On Omarchy, refresh the bar widget too. The shell reloads plugin files on its own.
+  # Preserve existing `pickforge.pickscribe` placements in place so the widget never vanishes.
   if command -v omarchy-shell >/dev/null 2>&1 || [ -d "$config_dir/omarchy" ]; then
-    mkdir -p "$plugin_dir"
-    install -m 644 "$src/omarchy/manifest.json" "$src/omarchy/Panel.qml" "$plugin_dir/"
     if [ -d "$legacy_plugin_dir" ]; then
-      install -m 644 "$src/omarchy/manifest.json" "$src/omarchy/Panel.qml" "$legacy_plugin_dir/"
+      sed 's/pickforge\.lalia/pickforge.pickscribe/g' "$src/omarchy/manifest.json" > "$legacy_plugin_dir/.manifest.json.tmp"
+      mv -f "$legacy_plugin_dir/.manifest.json.tmp" "$legacy_plugin_dir/manifest.json"
+      sed 's/pickforge\.lalia/pickforge.pickscribe/g' "$src/omarchy/Panel.qml" > "$legacy_plugin_dir/.Panel.qml.tmp"
+      mv -f "$legacy_plugin_dir/.Panel.qml.tmp" "$legacy_plugin_dir/Panel.qml"
+    fi
+    if [ -d "$plugin_dir" ] || [ ! -d "$legacy_plugin_dir" ]; then
+      mkdir -p "$plugin_dir"
+      install -m 644 "$src/omarchy/manifest.json" "$src/omarchy/Panel.qml" "$plugin_dir/"
     fi
   fi
 

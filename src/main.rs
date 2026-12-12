@@ -213,6 +213,7 @@ fn daemon() -> Result<()> {
         Arc::clone(&restart),
     ));
     let _instance_lock = control::listen(commands.clone(), Arc::clone(&hub), Arc::clone(&updater))?;
+    update::complete_legacy_migration();
     let transcriber = Arc::new(Transcriber::load(&config)?);
     hotkey::spawn(commands);
     if update::checks_enabled(&config) {

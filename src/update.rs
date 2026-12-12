@@ -4,9 +4,10 @@
 //! never text, audio, or settings.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, symlink};
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,6 +36,8 @@ const ASSET: &str = "lalia-x86_64-unknown-linux-gnu.tar.xz";
 /// The one top folder of the release tarball.
 const TOP: &str = "lalia-x86_64-unknown-linux-gnu";
 const BINARY: &str = "lalia";
+const LEGACY_BINARY: &str = "pickscribe";
+const SERVICE_UNIT: &str = include_str!("../packaging/lalia.service");
 
 const CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -537,6 +540,10 @@ fn refresh_plugin(files: &[PathBuf]) -> Result<()> {
     let plugins = config::config_dir()
         .with_file_name("omarchy")
         .join("plugins");
+    refresh_plugin_in(&plugins, files)
+}
+
+fn refresh_plugin_in(plugins: &Path, files: &[PathBuf]) -> Result<()> {
     for plugin_id in ["pickforge.lalia", "pickforge.pickscribe"] {
         let dir = plugins.join(plugin_id);
         if !dir.is_dir() {
@@ -545,11 +552,107 @@ fn refresh_plugin(files: &[PathBuf]) -> Result<()> {
         for file in files {
             let name = file.file_name().context("widget file has no name")?;
             let temp = dir.join(format!(".{}.tmp", name.to_string_lossy()));
-            fs::copy(file, &temp)?;
+            if plugin_id == "pickforge.pickscribe" {
+                let text = fs::read_to_string(file)?;
+                fs::write(
+                    &temp,
+                    text.replace("pickforge.lalia", "pickforge.pickscribe"),
+                )?;
+            } else {
+                fs::copy(file, &temp)?;
+            }
             fs::rename(&temp, dir.join(name))?;
         }
     }
     Ok(())
+}
+
+/// Finishes upgrading a v0.3.x `pickscribe` install after its legacy self-updater replaces the
+/// binary in place: promotes the real binary to `lalia`, symlinks `pickscribe -> lalia`, and
+/// switches a legacy non-symlink `pickscribe.service` unit to `lalia.service` with its alias.
+/// Never touches `~/.config/pickscribe` or `~/.local/share/pickscribe`.
+pub fn complete_legacy_migration() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    if blocked(&exe).is_some() {
+        return;
+    }
+    let lalia_bin = match migrate_legacy_binary(&exe) {
+        Ok(path) => path,
+        Err(err) => {
+            eprintln!("lalia: cannot finish binary rename migration: {err:#}");
+            return;
+        }
+    };
+    let unit_dir = config::config_dir().with_file_name("systemd").join("user");
+    let was_enabled = std::process::Command::new("systemctl")
+        .args(["--user", "is-enabled", "--quiet", "pickscribe.service"])
+        .status()
+        .is_ok_and(|s| s.success());
+    match migrate_legacy_unit(&unit_dir, &lalia_bin) {
+        Ok(true) => reload_migrated_unit(was_enabled),
+        Ok(false) => {}
+        Err(err) => eprintln!("lalia: cannot finish systemd unit migration: {err:#}"),
+    }
+}
+
+fn migrate_legacy_binary(exe: &Path) -> Result<PathBuf> {
+    if exe.file_name() != Some(OsStr::new(LEGACY_BINARY)) {
+        return Ok(exe.to_path_buf());
+    }
+    let dir = exe.parent().context("binary has no parent folder")?;
+    let lalia = dir.join(BINARY);
+    let pid = std::process::id();
+    let temp_bin = dir.join(format!(".lalia.migrate.{pid}"));
+    let _ = fs::remove_file(&temp_bin);
+    if fs::hard_link(exe, &temp_bin).is_err() {
+        fs::copy(exe, &temp_bin).context("cannot stage lalia binary")?;
+    }
+    fs::rename(&temp_bin, &lalia).with_context(|| format!("cannot promote {}", lalia.display()))?;
+    let temp_link = dir.join(format!(".pickscribe.migrate.{pid}"));
+    let _ = fs::remove_file(&temp_link);
+    symlink(BINARY, &temp_link).context("cannot stage pickscribe symlink")?;
+    fs::rename(&temp_link, exe).with_context(|| format!("cannot symlink {}", exe.display()))?;
+    File::open(dir)?.sync_all()?;
+    Ok(lalia)
+}
+
+fn migrate_legacy_unit(unit_dir: &Path, lalia_bin: &Path) -> Result<bool> {
+    let legacy = unit_dir.join("pickscribe.service");
+    let current = unit_dir.join("lalia.service");
+    let Ok(meta) = fs::symlink_metadata(&legacy) else {
+        return Ok(false);
+    };
+    if !meta.file_type().is_file() || current.exists() {
+        return Ok(false);
+    }
+    let pid = std::process::id();
+    let temp_unit = unit_dir.join(format!(".lalia.service.migrate.{pid}"));
+    let rendered = SERVICE_UNIT.replace("@BIN@", &lalia_bin.to_string_lossy());
+    fs::write(&temp_unit, rendered).context("cannot stage lalia.service")?;
+    fs::rename(&temp_unit, &current).context("cannot install lalia.service")?;
+    let temp_link = unit_dir.join(format!(".pickscribe.service.migrate.{pid}"));
+    let _ = fs::remove_file(&temp_link);
+    symlink("lalia.service", &temp_link).context("cannot stage pickscribe.service alias")?;
+    fs::rename(&temp_link, &legacy).context("cannot replace legacy pickscribe.service")?;
+    Ok(true)
+}
+
+fn reload_migrated_unit(was_enabled: bool) {
+    let reloaded = std::process::Command::new("systemctl")
+        .args(["--user", "daemon-reload"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !reloaded || !was_enabled {
+        return;
+    }
+    let _ = std::process::Command::new("systemctl")
+        .args(["--user", "disable", "pickscribe.service"])
+        .status();
+    let _ = std::process::Command::new("systemctl")
+        .args(["--user", "enable", "--force", "lalia.service"])
+        .status();
 }
 
 #[cfg(test)]
@@ -728,6 +831,93 @@ mod tests {
             ("lalia-x86_64-unknown-linux-gnu/lalia", Regular, b"b"),
         ]);
         assert!(extract(&twice, &dir).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_binary_migration_promotes_pickscribe_to_lalia_and_symlinks() {
+        let dir = scratch("migrate-bin");
+        let pickscribe = dir.join("pickscribe");
+        fs::write(&pickscribe, b"lalia-binary-bytes").unwrap();
+
+        let promoted = migrate_legacy_binary(&pickscribe).unwrap();
+        let lalia = dir.join("lalia");
+        assert_eq!(promoted, lalia);
+        assert!(fs::symlink_metadata(&lalia).unwrap().file_type().is_file());
+        assert_eq!(fs::read(&lalia).unwrap(), b"lalia-binary-bytes");
+        assert!(
+            fs::symlink_metadata(&pickscribe)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_link(&pickscribe).unwrap(), PathBuf::from("lalia"));
+        // Calling again on the canonical binary is a no-op.
+        assert_eq!(migrate_legacy_binary(&lalia).unwrap(), lalia);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_unit_migration_creates_lalia_service_and_aliases_pickscribe() {
+        let dir = scratch("migrate-unit");
+        let legacy = dir.join("pickscribe.service");
+        fs::write(
+            &legacy,
+            "[Service]\nExecStart=/home/u/.local/bin/pickscribe\n",
+        )
+        .unwrap();
+        let lalia_bin = PathBuf::from("/home/u/.local/bin/lalia");
+
+        assert!(migrate_legacy_unit(&dir, &lalia_bin).unwrap());
+        let current = dir.join("lalia.service");
+        let body = fs::read_to_string(&current).unwrap();
+        assert!(body.contains("ExecStart=/home/u/.local/bin/lalia"));
+        assert!(body.contains("Alias=pickscribe.service"));
+        assert!(
+            fs::symlink_metadata(&legacy)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_link(&legacy).unwrap(),
+            PathBuf::from("lalia.service")
+        );
+        // Second call is a no-op once migrated.
+        assert!(!migrate_legacy_unit(&dir, &lalia_bin).unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn refresh_plugin_preserves_legacy_plugin_identity() {
+        let dir = scratch("refresh-plugin");
+        let src = dir.join("src");
+        let plugins = dir.join("plugins");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(plugins.join("pickforge.lalia")).unwrap();
+        fs::create_dir_all(plugins.join("pickforge.pickscribe")).unwrap();
+
+        let manifest = src.join("manifest.json");
+        let panel = src.join("Panel.qml");
+        fs::write(&manifest, r#"{"id": "pickforge.lalia", "name": "Lalia"}"#).unwrap();
+        fs::write(
+            &panel,
+            "moduleName: \"pickforge.lalia\"\nipcTarget: \"pickforge.lalia\"\n",
+        )
+        .unwrap();
+
+        refresh_plugin_in(&plugins, &[manifest, panel]).unwrap();
+
+        let new_manifest =
+            fs::read_to_string(plugins.join("pickforge.lalia/manifest.json")).unwrap();
+        let legacy_manifest =
+            fs::read_to_string(plugins.join("pickforge.pickscribe/manifest.json")).unwrap();
+        let legacy_panel =
+            fs::read_to_string(plugins.join("pickforge.pickscribe/Panel.qml")).unwrap();
+        assert!(new_manifest.contains(r#""id": "pickforge.lalia""#));
+        assert!(legacy_manifest.contains(r#""id": "pickforge.pickscribe""#));
+        assert!(legacy_panel.contains(r#"moduleName: "pickforge.pickscribe""#));
+        assert!(legacy_panel.contains(r#"ipcTarget: "pickforge.pickscribe""#));
         fs::remove_dir_all(dir).unwrap();
     }
 }
