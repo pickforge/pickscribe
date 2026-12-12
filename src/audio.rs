@@ -104,7 +104,7 @@ impl Recorder {
                     usize::try_from(limit.saturating_sub(resampler.received)).unwrap_or(usize::MAX);
                 resampler.push(&mono[..mono.len().min(room)], pcm);
             },
-            |err| eprintln!("pickscribe: microphone error: {err}"),
+            |err| eprintln!("lalia: microphone error: {err}"),
             None,
         )?;
         stream.play()?;

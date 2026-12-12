@@ -194,7 +194,7 @@ impl Session {
                 self.preview = Some((end, text.unwrap_or_default()));
                 // And it holds back no part or tail.
                 if let Err(err) = heard {
-                    eprintln!("pickscribe: preview failed: {err:#}");
+                    eprintln!("lalia: preview failed: {err:#}");
                 }
                 return;
             }
@@ -202,7 +202,7 @@ impl Session {
         match done {
             Ok(()) => self.failures = 0,
             Err(err) => {
-                eprintln!("pickscribe: transcription failed, it is tried again: {err:#}");
+                eprintln!("lalia: transcription failed, it is tried again: {err:#}");
                 self.retry_at = self.levels.measured() + (RETRY_AFTER << self.failures.min(3));
                 self.failures += 1;
             }

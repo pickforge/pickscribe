@@ -412,7 +412,7 @@ pub fn run_due(client: &cleanup::Client, config: &Config, hub: &Arc<Hub>) {
         announce,
     );
     if let Err(err) = result {
-        eprintln!("pickscribe: review failed: {err:#}");
+        eprintln!("lalia: review failed: {err:#}");
     }
 }
 
@@ -435,25 +435,31 @@ fn drain_due(
     Ok(())
 }
 
-/// Tells the user about a suggestion. Clicking the notification opens the PickScribe panel on
+/// Tells the user about a suggestion. Clicking the notification opens the Lalia panel on
 /// Omarchy, where the user adds or ignores it; a stray click never changes the dictionary.
 pub fn announce() {
     std::thread::spawn(move || {
         let clicked = Command::new("notify-send")
             .args([
-                "--app-name=PickScribe",
+                "--app-name=Lalia",
                 "--icon=audio-input-microphone-symbolic",
                 "--action=default=Review",
                 "--wait",
                 "Dictionary suggestion",
-                "Open PickScribe to review a possible correction.",
+                "Open Lalia to review a possible correction.",
             ])
             .output()
             .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "default");
         if clicked {
-            let _ = Command::new("omarchy-shell")
-                .args(["-q", "pickforge.pickscribe", "open"])
-                .status();
+            let opened = Command::new("omarchy-shell")
+                .args(["-q", "pickforge.lalia", "open"])
+                .status()
+                .is_ok_and(|status| status.success());
+            if !opened {
+                let _ = Command::new("omarchy-shell")
+                    .args(["-q", "pickforge.pickscribe", "open"])
+                    .status();
+            }
         }
     });
 }

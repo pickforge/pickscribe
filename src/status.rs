@@ -1,4 +1,4 @@
-//! Live daemon state for `pickscribe watch`, which the Omarchy bar widget follows. Each change
+//! Live daemon state for `lalia watch`, which the Omarchy bar widget follows. Each change
 //! sends a full JSON snapshot line to every watcher. Snapshots never hold transcript text.
 
 use std::io::Write;
@@ -73,7 +73,7 @@ impl Default for Hub {
                     state: State::Idle,
                     raw: false,
                     version: env!("CARGO_PKG_VERSION"),
-                    commit: env!("PICKSCRIBE_COMMIT"),
+                    commit: env!("LALIA_COMMIT"),
                     api_key: false,
                     history_rev: 0,
                     dictionary_rev: 0,

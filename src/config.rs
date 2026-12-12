@@ -14,7 +14,7 @@ pub const API_KEY_VAR: &str = "ANTHROPIC_API_KEY";
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub whisper_model: PathBuf,
-    /// Languages you speak. With more than one, PickScribe detects which of them each
+    /// Languages you speak. With more than one, Lalia detects which of them each
     /// recording uses.
     pub languages: Vec<String>,
     pub cleanup_model: String,
@@ -32,7 +32,7 @@ pub struct Config {
     /// Unload the Whisper model from GPU/RAM after this many idle seconds. 0 keeps it loaded.
     pub idle_unload_secs: u64,
     /// Checks GitHub for a newer release at start and every hour. The check sends no text,
-    /// audio, or settings. `PICKSCRIBE_NO_UPDATE_CHECK=1` also turns it off.
+    /// audio, or settings. `LALIA_NO_UPDATE_CHECK=1` (or `PICKSCRIBE_NO_UPDATE_CHECK=1`) also turns it off.
     pub update_check: bool,
 }
 

@@ -101,7 +101,7 @@ fn deliver_with(
         return Delivery::SessionLocked { copied: false };
     }
     if let Err(err) = copy(text) {
-        eprintln!("pickscribe: copy failed: {err:#}");
+        eprintln!("lalia: copy failed: {err:#}");
         return Delivery::CopyFailed;
     }
     paste()
@@ -132,7 +132,7 @@ fn paste_with(
     match dispatch(&args) {
         Ok(()) => Delivery::Pasted,
         Err(err) => {
-            eprintln!("pickscribe: paste failed: {err:#}");
+            eprintln!("lalia: paste failed: {err:#}");
             Delivery::PasteFailed
         }
     }
@@ -179,21 +179,18 @@ fn active_window() -> Option<serde_json::Value> {
     {
         Ok(output) => output,
         Err(err) => {
-            eprintln!("pickscribe: cannot read Hyprland focus: {err}");
+            eprintln!("lalia: cannot read Hyprland focus: {err}");
             return None;
         }
     };
     if !output.status.success() {
-        eprintln!(
-            "pickscribe: hyprctl activewindow failed with {}",
-            output.status
-        );
+        eprintln!("lalia: hyprctl activewindow failed with {}", output.status);
         return None;
     }
     match serde_json::from_slice(&output.stdout) {
         Ok(window) => Some(window),
         Err(_) => {
-            eprintln!("pickscribe: hyprctl activewindow returned invalid JSON");
+            eprintln!("lalia: hyprctl activewindow returned invalid JSON");
             None
         }
     }

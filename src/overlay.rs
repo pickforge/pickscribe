@@ -70,7 +70,7 @@ impl Theme {
         let (r, g, b) = self.text;
         let (mr, mg, mb) = self.muted;
         format!(
-            "window.pickscribe {{ background: transparent; }}\n\
+            "window.lalia {{ background: transparent; }}\n\
              label.notice, label.live {{ color: rgb({r}, {g}, {b}); font-family: 'Geist', 'Inter', sans-serif; font-size: 12px; }}\n\
              label.live {{ font-size: 13px; }}\n\
              label.timer {{ color: rgb({mr}, {mg}, {mb}); font-family: 'Geist Mono', 'JetBrains Mono', monospace; font-size: 11px; font-variant-numeric: tabular-nums; }}",
@@ -141,7 +141,7 @@ pub fn check_supported() -> anyhow::Result<()> {
     gtk::init()?;
     if !gtk4_layer_shell::is_supported() {
         anyhow::bail!(
-            "PickScribe needs a Wayland compositor with wlr-layer-shell support (Hyprland, wlroots, or KDE)"
+            "Lalia needs a Wayland compositor with wlr-layer-shell support (Hyprland, wlroots, or KDE)"
         );
     }
     Ok(())
@@ -149,7 +149,7 @@ pub fn check_supported() -> anyhow::Result<()> {
 
 pub fn run(events: async_channel::Receiver<UiEvent>, level: Level) {
     let app = gtk::Application::builder()
-        .application_id("dev.pickforge.PickScribe")
+        .application_id("dev.pickforge.Lalia")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
     app.connect_activate(move |app| {
@@ -163,12 +163,12 @@ pub fn run(events: async_channel::Receiver<UiEvent>, level: Level) {
 fn build(app: &gtk::Application, events: async_channel::Receiver<UiEvent>, level: Level) {
     install_css();
     let window = gtk::ApplicationWindow::new(app);
-    window.add_css_class("pickscribe");
+    window.add_css_class("lalia");
     window.set_default_size(WIDTH, HEIGHT);
     window.set_resizable(false);
     window.init_layer_shell();
     window.set_layer(Layer::Overlay);
-    window.set_namespace(Some("pickscribe"));
+    window.set_namespace(Some("lalia"));
     window.set_anchor(Edge::Bottom, true);
     window.set_margin(Edge::Bottom, BOTTOM_MARGIN);
     window.set_keyboard_mode(KeyboardMode::None);

@@ -323,7 +323,7 @@ impl crate::live::Engine for Transcriber {
 
     fn warm_up(&self) {
         if let Err(err) = Transcriber::warm_up(self) {
-            eprintln!("pickscribe: cannot warm up model: {err:#}");
+            eprintln!("lalia: cannot warm up model: {err:#}");
         }
     }
 
