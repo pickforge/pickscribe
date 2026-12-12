@@ -14,7 +14,7 @@ use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use crate::audio::Level;
 use crate::pipeline::UiEvent;
 
-const WIDTH: i32 = 216;
+const WIDTH: i32 = 240;
 /// With live text, the capsule grows up to this width.
 const MAX_WIDTH: i32 = 560;
 /// It grows in steps, so it does not resize with every word.
@@ -28,35 +28,39 @@ const BAR_GAP: f64 = 3.0;
 const COMPACT_BARS: usize = 14;
 const COMPACT_LEFT: f64 = 16.0;
 const TEXT_LEFT: i32 = 108;
-const TEXT_RIGHT: i32 = 20;
+const TEXT_RIGHT: i32 = 58;
+const TIMER_RIGHT: i32 = 16;
 /// The waveform scrolls at a fixed rate whatever the monitor refresh rate is.
 const SAMPLE_EVERY_US: i64 = 33_000;
 const NOTICE_TIME: Duration = Duration::from_millis(2600);
 
-const SURFACE_ALPHA: f64 = 0.94;
-const HAIRLINE_ALPHA: f64 = 0.10;
+const SURFACE_ALPHA: f64 = 0.96;
 
 type Rgb = (f64, f64, f64);
 
-/// Capsule colors: Pickforge v3 ("Marble and Ember") Pontilhado tokens.
+/// Capsule colors: Pickforge v3 ("Marble and Ember") Presence + Plinth tokens.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Theme {
+    /// Floating pill surface (`surface-2` #17171A, no bordered chrome).
     surface: Rgb,
-    /// Bars for dictation with AI cleanup (ember).
+    /// Bars for dictation with AI cleanup (`ember` #FF7A1A).
     accent: Rgb,
-    /// Bars for raw dictation (marble).
+    /// Bars for raw dictation (`marble` #E9E6DF).
     marble: Rgb,
-    /// Notices and live text (ink).
+    /// Notices and live text (`ink` #F2F2F3).
     text: Rgb,
+    /// Quiet Plinth timer (`muted` #8B8B93).
+    muted: Rgb,
 }
 
 impl Default for Theme {
     fn default() -> Self {
         Self {
-            surface: (15.0 / 255.0, 15.0 / 255.0, 17.0 / 255.0),
+            surface: (23.0 / 255.0, 23.0 / 255.0, 26.0 / 255.0),
             accent: (1.0, 122.0 / 255.0, 26.0 / 255.0),
             marble: (233.0 / 255.0, 230.0 / 255.0, 223.0 / 255.0),
             text: (242.0 / 255.0, 242.0 / 255.0, 243.0 / 255.0),
+            muted: (139.0 / 255.0, 139.0 / 255.0, 147.0 / 255.0),
         }
     }
 }
@@ -64,13 +68,18 @@ impl Default for Theme {
 impl Theme {
     fn css(&self) -> String {
         let (r, g, b) = self.text;
+        let (mr, mg, mb) = self.muted;
         format!(
             "window.pickscribe {{ background: transparent; }}\n\
              label.notice, label.live {{ color: rgb({r}, {g}, {b}); font-family: 'Geist', 'Inter', sans-serif; font-size: 12px; }}\n\
-             label.live {{ font-size: 13px; }}",
+             label.live {{ font-size: 13px; }}\n\
+             label.timer {{ color: rgb({mr}, {mg}, {mb}); font-family: 'Geist Mono', 'JetBrains Mono', monospace; font-size: 11px; font-variant-numeric: tabular-nums; }}",
             r = (r * 255.0).round(),
             g = (g * 255.0).round(),
-            b = (b * 255.0).round()
+            b = (b * 255.0).round(),
+            mr = (mr * 255.0).round(),
+            mg = (mg * 255.0).round(),
+            mb = (mb * 255.0).round()
         )
     }
 }
@@ -88,6 +97,8 @@ struct View {
     theme: Theme,
     levels: VecDeque<f32>,
     now_us: i64,
+    started_us: i64,
+    last_second: i64,
     last_sample_us: i64,
     last_draw_us: i64,
     notice_id: u64,
@@ -103,6 +114,8 @@ impl Default for View {
             theme: Theme::default(),
             levels: VecDeque::from(vec![0.0; BARS]),
             now_us: 0,
+            started_us: 0,
+            last_second: -1,
             last_sample_us: 0,
             last_draw_us: 0,
             notice_id: 0,
@@ -118,6 +131,7 @@ struct Widgets {
     area: gtk::DrawingArea,
     label: gtk::Label,
     live: gtk::Label,
+    timer: gtk::Label,
     view: Rc<RefCell<View>>,
     level: Level,
     tick: Rc<RefCell<Option<gtk::TickCallbackId>>>,
@@ -196,10 +210,12 @@ fn build(app: &gtk::Application, events: async_channel::Receiver<UiEvent>, level
     live.set_ellipsize(gtk::pango::EllipsizeMode::Start);
     // The waveform is drawn at the left in every locale, so the text keeps its side.
     live.set_direction(gtk::TextDirection::Ltr);
+    let timer = make_timer_label();
     let overlay = gtk::Overlay::new();
     overlay.set_child(Some(&area));
     overlay.add_overlay(&label);
     overlay.add_overlay(&live);
+    overlay.add_overlay(&timer);
     window.set_child(Some(&overlay));
 
     let widgets = Widgets {
@@ -207,6 +223,7 @@ fn build(app: &gtk::Application, events: async_channel::Receiver<UiEvent>, level
         area,
         label,
         live,
+        timer,
         view,
         level,
         tick: Rc::new(RefCell::new(None)),
@@ -216,6 +233,22 @@ fn build(app: &gtk::Application, events: async_channel::Receiver<UiEvent>, level
             apply(&widgets, event);
         }
     });
+}
+
+fn make_timer_label() -> gtk::Label {
+    let timer = gtk::Label::builder()
+        .halign(gtk::Align::End)
+        .valign(gtk::Align::Center)
+        .margin_end(TIMER_RIGHT)
+        .single_line_mode(true)
+        .visible(false)
+        .build();
+    timer.add_css_class("timer");
+    timer
+}
+
+fn format_elapsed(seconds: u64) -> String {
+    format!("{:02}:{:02}", seconds / 60, seconds % 60)
 }
 
 fn install_css() {
@@ -270,6 +303,7 @@ fn sync_tick(widgets: &Widgets, animate: bool) {
     }
     let view = Rc::clone(&widgets.view);
     let level = widgets.level.clone();
+    let timer = widgets.timer.clone();
     let slot = Rc::clone(&widgets.tick);
     let id = widgets.area.add_tick_callback(move |area, clock| {
         let mut view = view.borrow_mut();
@@ -277,7 +311,18 @@ fn sync_tick(widgets: &Widgets, animate: bool) {
             *slot.borrow_mut() = None;
             return glib::ControlFlow::Break;
         }
-        if tick(&mut view, clock.frame_time(), &level) {
+        let now_us = clock.frame_time();
+        if matches!(view.mode, Mode::Listening { .. }) {
+            if view.started_us == 0 {
+                view.started_us = now_us;
+            }
+            let elapsed = (now_us - view.started_us).max(0) / 1_000_000;
+            if elapsed != view.last_second {
+                view.last_second = elapsed;
+                timer.set_text(&format_elapsed(elapsed as u64));
+            }
+        }
+        if tick(&mut view, now_us, &level) {
             area.queue_draw();
         }
         glib::ControlFlow::Continue
@@ -302,6 +347,8 @@ fn apply(widgets: &Widgets, event: UiEvent) {
             UiEvent::Listening { raw } => {
                 view.mode = Mode::Listening { raw: *raw };
                 view.levels.iter_mut().for_each(|level| *level = 0.0);
+                view.started_us = 0;
+                view.last_second = -1;
                 view.last_sample_us = 0;
                 view.last_draw_us = 0;
                 view.text.clear();
@@ -324,6 +371,7 @@ fn apply(widgets: &Widgets, event: UiEvent) {
     match event {
         UiEvent::Hidden => {
             sync_tick(widgets, false);
+            widgets.timer.set_visible(false);
             widgets.window.set_visible(false);
             // A hidden capsule holds no text.
             clear_text(widgets);
@@ -331,6 +379,7 @@ fn apply(widgets: &Widgets, event: UiEvent) {
         UiEvent::Notice(text) => {
             sync_tick(widgets, false);
             clear_text(widgets);
+            widgets.timer.set_visible(false);
             widgets.label.set_text(&text);
             widgets.label.set_visible(true);
             widgets.window.set_visible(true);
@@ -340,12 +389,15 @@ fn apply(widgets: &Widgets, event: UiEvent) {
         UiEvent::Listening { .. } => {
             clear_text(widgets);
             widgets.label.set_visible(false);
+            widgets.timer.set_text("00:00");
+            widgets.timer.set_visible(true);
             widgets.window.set_visible(true);
             widgets.area.queue_draw();
             sync_tick(widgets, true);
         }
         UiEvent::Thinking { .. } => {
             widgets.label.set_visible(false);
+            widgets.timer.set_visible(false);
             widgets.window.set_visible(true);
             widgets.area.queue_draw();
             sync_tick(widgets, true);
@@ -416,15 +468,12 @@ fn hide_notice_later(widgets: Widgets, notice: u64) {
 
 fn draw(cr: &cairo::Context, width: f64, height: f64, view: &View) {
     let theme = view.theme;
-    capsule(cr, 0.5, 0.5, width - 1.0, height - 1.0);
+    capsule(cr, 0.0, 0.0, width, height);
     let (r, g, b) = theme.surface;
     cr.set_source_rgba(r, g, b, SURFACE_ALPHA);
-    let _ = cr.fill_preserve();
-    cr.set_source_rgba(1.0, 1.0, 1.0, HAIRLINE_ALPHA);
-    cr.set_line_width(1.0);
-    let _ = cr.stroke();
+    let _ = cr.fill();
     let color = |raw: bool| if raw { theme.marble } else { theme.accent };
-    let (count, left) = if view.text.is_empty() {
+    let (count, left) = if view.text.is_empty() && !matches!(view.mode, Mode::Listening { .. }) {
         (BARS, (width - bars_width(BARS)) / 2.0)
     } else {
         (COMPACT_BARS, COMPACT_LEFT)
@@ -524,6 +573,13 @@ mod tests {
         assert_eq!(capsule_width(5_000), MAX_WIDTH);
         // The compact waveform ends before the text starts.
         assert!(COMPACT_LEFT + bars_width(COMPACT_BARS) < f64::from(TEXT_LEFT));
+    }
+
+    #[test]
+    fn elapsed_timer_formats_minutes_and_seconds() {
+        assert_eq!(format_elapsed(0), "00:00");
+        assert_eq!(format_elapsed(7), "00:07");
+        assert_eq!(format_elapsed(65), "01:05");
     }
 
     #[test]

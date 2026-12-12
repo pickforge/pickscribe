@@ -114,10 +114,10 @@ Panel {
   property bool confirmClear: false
 
   function stateLabel() {
-    if (offline) return "Not running"
-    if (listening) return rawMode ? "Listening, raw" : "Listening"
-    if (thinking) return "Thinking"
-    return "Idle"
+    if (offline) return "offline"
+    if (listening) return rawMode ? "listening · raw" : "listening"
+    if (thinking) return "thinking"
+    return "idle"
   }
 
   // `env` turns a missing binary into a quiet exit 127 instead of a
@@ -504,7 +504,7 @@ Panel {
             visible: !!root.snapshot && root.daemonUp
             text: root.snapshot && root.snapshot.api_key ? "API key set, AI cleanup is on"
                                                          : "No API key, Right Alt pastes raw text"
-            color: root.snapshot && root.snapshot.api_key ? root.dim : root.urgent
+            color: root.snapshot && root.snapshot.api_key ? root.dim : root.brandEmber
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
             wrapMode: Text.WordWrap
