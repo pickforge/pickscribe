@@ -1,11 +1,11 @@
 #!/bin/bash
-# Fake pickscribe for testing the Omarchy plugin. It follows the daemon
-# protocol with canned data kept in $PICKSCRIBE_STUB_DIR.
-# Set PICKSCRIBE_STUB_CYCLE=0 to stop the automatic state changes on watch.
+# Fake lalia for testing the Omarchy plugin. It follows the daemon
+# protocol with canned data kept in $LALIA_STUB_DIR (or $PICKSCRIBE_STUB_DIR).
+# Set LALIA_STUB_CYCLE=0 to stop the automatic state changes on watch.
 # Any argument equal to "fail" makes the command fail, to test error display.
 set -euo pipefail
 
-dir=${PICKSCRIBE_STUB_DIR:-${XDG_RUNTIME_DIR:-/tmp}/pickscribe-stub}
+dir=${LALIA_STUB_DIR:-${PICKSCRIBE_STUB_DIR:-${XDG_RUNTIME_DIR:-/tmp}/lalia-stub}}
 mkdir -p "$dir"
 state=$dir/state.json
 history=$dir/history.json
@@ -24,7 +24,7 @@ JSON
     {id:"\($now - 4000)789", at:($now - 4000), mode:"ai", text:"The dictation daemon now writes timings for every step, so we can see where the latency comes from. Transcription is fast. Cleanup takes most of the time on long recordings, which is expected.", delivered:true}
   ]' >"$history"
   echo '[{"text":"Pickforge","heard":null},{"text":"Pickforge","heard":"Bitforge"},{"text":"Omarchy","heard":null}]' >"$dict"
-  echo '[{"id":"1-0","heard":"pix scribe","meant":"PickScribe","reason":"dictionary term","example":"o pix scribe travou de novo quando eu apertei o alt"},{"id":"1-1","heard":"hyper land","meant":"Hyprland","reason":"dictionary term","example":"o hyper land tá com o monitor piscando"}]' >"$suggestions"
+  echo '[{"id":"1-0","heard":"la lia","meant":"Lalia","reason":"dictionary term","example":"o la lia travou de novo quando eu apertei o alt"},{"id":"1-1","heard":"hyper land","meant":"Hyprland","reason":"dictionary term","example":"o hyper land tá com o monitor piscando"}]' >"$suggestions"
 fi
 
 fail_on() {
@@ -62,7 +62,7 @@ watch)
     fi
     sleep 1
     tick=$((tick + 1))
-    if [[ ${PICKSCRIBE_STUB_CYCLE:-1} == 1 && $((tick % 4)) == 0 ]]; then
+    if [[ ${LALIA_STUB_CYCLE:-${PICKSCRIBE_STUB_CYCLE:-1}} == 1 && $((tick % 4)) == 0 ]]; then
       case $(jq -r .state "$state") in
       idle) update '.state = "listening" | .raw = (.history_rev % 2 == 0)' ;;
       listening) update '.state = "thinking"' ;;
@@ -80,7 +80,7 @@ toggle)
   ;;
 cancel) update '.state = "idle"' ;;
 update)
-  [[ $(jq -r '.update.version // empty' "$state") ]] || { echo "PickScribe is up to date."; exit 0; }
+  [[ $(jq -r '.update.version // empty' "$state") ]] || { echo "Lalia is up to date."; exit 0; }
   sleep 2
   update '.update.installed = true'
   ;;
