@@ -1,15 +1,28 @@
-PickScribe 0.3.1 focuses on lower idle battery and memory usage, faster transcription, and fewer Whisper hallucinations on trailing silence across both desktop and Android.
+# Pickforge Lalia 0.4.0
+
+PickScribe adopts Pickforge Studio Brand v3 ("Marble and Ember") and becomes
+**Pickforge Lalia** (`lalia`), shipping a standalone installer, signed
+self-update continuity across the rename, and refreshed desktop and Android
+surfaces.
 
 ## Desktop
 
-- **Zero idle wakeups**: The hidden overlay no longer ticks on monitor VSync (animations cap at 30 fps while active), and keyboard hotplug detection now uses Linux `inotify` + `eventfd` instead of polling `/dev/input` every 3 seconds.
-- **Idle VRAM & RAM release**: The Whisper model automatically unloads after 5 minutes of inactivity (`idle_unload_secs = 300` in `~/.config/pickscribe/pickscribe.toml`, `0` to disable) and warms back up in the background when you start speaking. `WhisperState` is now allocated lazily after each recording.
-- **Cleaner transcripts on silence**: Grounded Whisper decoding (`no_timestamps = false`), proportional token caps, `no_speech_prob` and short-clip low-confidence/prompt-echo guards, per-part phrase-loop cleanup (`drop_repeats`), and skipping confirmed zero-speech silence while preserving short real words.
-- **Lower latency & overhead**: Live previews use greedy decoding and abort immediately on the stop tap, audio capture and pause tracking avoid per-frame allocations, and `history.jsonl` appends in place when under the entry limit.
+- **Brand v3 ("Marble and Ember") & rename to Pickforge Lalia**: Adopted the
+  Brand v3 Plate artwork, studio Colophon, canonical Tablet icons, GTK4
+  Presence/Plinth overlay styling, and Omarchy bar widget (`pickforge.lalia`).
+- **Seamless rename continuity**: Crate `pickforge-lalia`, binary `lalia` with
+  `pickscribe` symlink/argv[0] compatibility shim, `lalia.service` with
+  `Alias=pickscribe.service`, automatic legacy v0.3.x binary/unit migration on
+  startup, and transition release archive preserving existing
+  `pickforge.pickscribe` Omarchy bar placements.
+- **Standalone installer (`scripts/install.sh`)**: POSIX installer requiring no
+  `sudo`, with mandatory `minisign` signature verification and exact SHA-256
+  enforcement from the verified `update.json` manifest.
 
 ## Android
 
-- **Much lower idle battery drain**: `DictationService` narrows its accessibility event mask dynamically (0 events when the screen is off or dictating, `TYPE_WINDOWS_CHANGED` only when the keyboard is closed), debounces focus refreshes, and stops polling thermal status every 100 ms in favor of Android's thermal listener.
-- **Immediate memory & NPU release**: Idle models and caches unload immediately when the screen turns off or Android reports memory pressure (`onTrimMemory` / `didHaveMemoryPressure`), and `Recorder` frees audio chunks as they stream instead of holding a duplicate copy in memory.
-- **Cleaner transcripts & faster UI**: Mirrors the desktop Whisper silence and hallucination guards in `pickscribe_whisper.cpp` and `pipeline.dart`, reuses a persistent Whisper worker isolate with `TransferableTypedData`, slices live captions before dictionary replacement, and skips redrawing the bubble during silent pauses.
-- **Missing-model check at the tap**: Tells you right when you tap the bubble if no speech model is downloaded yet, instead of recording first.
+- **Brand v3 mobile refresh**: Marble and Ember theme, GFS Didot display
+  typography, canonical Tablet launcher icons, and `CalliopeBust` artwork.
+- **Display rename with upgrade continuity**: App display name updated to
+  **Lalia** (`pickforge_lalia` Dart package) while preserving `applicationId`
+  `dev.pickforge.pickscribe` for seamless in-place updates.
