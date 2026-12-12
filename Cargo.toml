@@ -1,6 +1,6 @@
 [package]
 name = "pickforge-lalia"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 description = "Pickforge Lalia by Pickforge Studio: press Right Alt, speak, and the text lands in the focused app"
 license = "MIT"
