@@ -3,8 +3,8 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:pickscribe/models.dart';
-import 'package:pickscribe/settings.dart';
+import 'package:pickforge_lalia/models.dart';
+import 'package:pickforge_lalia/settings.dart';
 
 void main() {
   late Directory dir;

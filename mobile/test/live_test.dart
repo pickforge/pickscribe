@@ -1,7 +1,7 @@
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:pickscribe/live.dart';
+import 'package:pickforge_lalia/live.dart';
 
 void main() {
   test('collapses runs of whitespace and trims', () {

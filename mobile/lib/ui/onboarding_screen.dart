@@ -45,10 +45,7 @@ class OnboardingScreen extends StatelessWidget {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Text(
-                              'Set up PickScribe',
-                              style: Theme.of(context).textTheme.headlineMedium,
-                            ),
+                            Text('Set up Lalia', style: Theme.of(context).textTheme.headlineMedium),
                             const SizedBox(height: 6),
                             Text(
                               bustState.label,
@@ -75,7 +72,7 @@ class OnboardingScreen extends StatelessWidget {
                 _Step(
                   number: 2,
                   title: 'Turn on the bubble',
-                  detail: 'In Accessibility, open Installed apps, then PickScribe dictation.',
+                  detail: 'In Accessibility, open Installed apps, then Lalia dictation.',
                   done: status.service,
                   action: 'Open',
                   onPressed: services.system.bridge.openAccessibilitySettings,

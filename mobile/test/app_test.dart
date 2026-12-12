@@ -3,9 +3,9 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:pickscribe/main.dart';
-import 'package:pickscribe/services.dart';
-import 'package:pickscribe/ui/theme.dart';
+import 'package:pickforge_lalia/main.dart';
+import 'package:pickforge_lalia/services.dart';
+import 'package:pickforge_lalia/ui/theme.dart';
 
 void fakePlatform({required bool service}) {
   final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
@@ -42,10 +42,10 @@ void main() {
   testWidgets('first launch shows setup, and skipping it opens History', (tester) async {
     fakePlatform(service: false);
     final services = await start(tester, onboarded: false);
-    await tester.pumpWidget(PickScribeApp(services: services));
+    await tester.pumpWidget(LaliaApp(services: services));
     // Onboarding shows the 8 fps animated Tablet mark at 64 px, so pump instead of settling.
     await tester.pump(const Duration(milliseconds: 300));
-    expect(find.text('Set up PickScribe'), findsOneWidget);
+    expect(find.text('Set up Lalia'), findsOneWidget);
 
     await tester.tap(find.text('Skip for now'));
     await tester.pumpAndSettle();
@@ -56,7 +56,7 @@ void main() {
   testWidgets('the tabs open Dictionary and Settings', (tester) async {
     fakePlatform(service: true);
     final services = await start(tester);
-    await tester.pumpWidget(PickScribeApp(services: services));
+    await tester.pumpWidget(LaliaApp(services: services));
     await tester.pumpAndSettle();
     expect(find.text('Finish setup'), findsOneWidget, reason: 'no model is downloaded');
 

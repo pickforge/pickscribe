@@ -80,7 +80,7 @@ class Dictionary {
   String serialize() => '$_header${entries.map((entry) => '${entry.line}\n').join()}';
 
   static const _header =
-      '# PickScribe dictionary: one term per line, or "heard -> meant" for a correction.\n';
+      '# Lalia dictionary: one term per line, or "heard -> meant" for a correction.\n';
 
   /// Returns false when the entry was already there.
   bool add(DictionaryEntry entry) {

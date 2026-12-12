@@ -18,19 +18,19 @@ Future<void> main() async {
     ], await rootBundle.loadString('assets/fonts/GFSDidot-OFL.txt'));
   });
   final services = await Services.start();
-  runApp(PickScribeApp(services: services));
+  runApp(LaliaApp(services: services));
 }
 
-class PickScribeApp extends StatefulWidget {
-  const PickScribeApp({super.key, required this.services});
+class LaliaApp extends StatefulWidget {
+  const LaliaApp({super.key, required this.services});
 
   final Services services;
 
   @override
-  State<PickScribeApp> createState() => _PickScribeAppState();
+  State<LaliaApp> createState() => _LaliaAppState();
 }
 
-class _PickScribeAppState extends State<PickScribeApp> with WidgetsBindingObserver {
+class _LaliaAppState extends State<LaliaApp> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
@@ -71,7 +71,7 @@ class _PickScribeAppState extends State<PickScribeApp> with WidgetsBindingObserv
     return ServicesScope(
       services: widget.services,
       child: MaterialApp(
-        title: 'PickScribe',
+        title: 'Lalia',
         debugShowCheckedModeBanner: false,
         theme: buildTheme(),
         home: ValueListenableBuilder(

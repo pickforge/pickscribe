@@ -214,7 +214,7 @@ class Pipeline {
   void begin(int session, {int thermal = 0}) {
     final model = _currentModel();
     if (model == null) {
-      throw PlatformException(code: 'model', message: 'Open PickScribe and download a model.');
+      throw PlatformException(code: 'model', message: 'Open Lalia and download a model.');
     }
     _rest?.cancel();
     _rest = null;
@@ -308,7 +308,7 @@ class Pipeline {
     final audioMs = recording.length * 1000 ~/ sampleRate;
     // Timings only: logs never hold dictated text.
     debugPrint(
-      'PickScribe: ${settings.settings.model}, ${audioMs}ms audio in ${parts.length} parts, '
+      'Lalia: ${settings.settings.model}, ${audioMs}ms audio in ${parts.length} parts, '
       'first text ${recording.firstTextMs ?? '-'}ms after begin, '
       '${recording.tailsUsed} of ${recording.tails} tails used, '
       '${clock.elapsedMilliseconds}ms after stop',
@@ -677,7 +677,7 @@ class Pipeline {
     final audioMs = dictation.samples * 1000 ~/ sampleRate;
     // Timings only: logs never hold dictated text.
     debugPrint(
-      'PickScribe: ${settings.settings.model}, ${audioMs}ms audio, '
+      'Lalia: ${settings.settings.model}, ${audioMs}ms audio, '
       'first text ${dictation.firstPartialMs ?? '-'}ms after begin, '
       '${stop.elapsedMilliseconds}ms after stop',
     );

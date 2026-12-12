@@ -5,13 +5,13 @@ import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:pickscribe/dictionary.dart';
-import 'package:pickscribe/history.dart';
-import 'package:pickscribe/live.dart';
-import 'package:pickscribe/models.dart';
-import 'package:pickscribe/pipeline.dart';
-import 'package:pickscribe/settings.dart';
-import 'package:pickscribe/whisper.dart';
+import 'package:pickforge_lalia/dictionary.dart';
+import 'package:pickforge_lalia/history.dart';
+import 'package:pickforge_lalia/live.dart';
+import 'package:pickforge_lalia/models.dart';
+import 'package:pickforge_lalia/pipeline.dart';
+import 'package:pickforge_lalia/settings.dart';
+import 'package:pickforge_lalia/whisper.dart';
 
 /// Answers each call with the next text and records what it was asked.
 class FakeModel implements Transcriber {

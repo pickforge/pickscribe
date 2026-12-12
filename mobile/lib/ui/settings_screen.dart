@@ -79,7 +79,7 @@ class SettingsScreen extends StatelessWidget {
                   title: 'Open-source licenses',
                   onTap: () => showLicensePage(
                     context: context,
-                    applicationName: 'PickScribe',
+                    applicationName: 'Pickforge Lalia',
                     applicationVersion: system.status.version,
                   ),
                 ),
