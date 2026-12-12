@@ -25,6 +25,7 @@ flutter:
     - assets/samples/jfk.wav
     - assets/fonts/OFL.txt
     - assets/fonts/GFSDidot-OFL.txt
+    - assets/busts/
   fonts:
     - family: GFS Didot
       fonts:

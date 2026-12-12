@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 
 import '../services.dart';
+import 'calliope_bust.dart';
 import 'theme.dart';
 
 /// The big left-aligned title at the top of each tab.
@@ -136,7 +137,7 @@ class SettingRow extends StatelessWidget {
   }
 }
 
-/// A short centered message with the Marble Tablet mark, for empty lists.
+/// A short centered message with Calliope sleeping, for empty lists.
 class EmptyState extends StatelessWidget {
   const EmptyState(this.message, {super.key, this.action});
 
@@ -151,8 +152,18 @@ class EmptyState extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const BrandMark(size: 72, faded: true),
-            const SizedBox(height: 16),
+            const CalliopeBust(
+              state: CalliopeState.sleeping,
+              width: 110,
+              height: 132,
+              animate: false,
+            ),
+            const SizedBox(height: 12),
+            const Text(
+              'sleeping',
+              style: TextStyle(fontFamily: mono, fontSize: 11, color: Palette.muted),
+            ),
+            const SizedBox(height: 10),
             Text(
               message,
               textAlign: TextAlign.center,
