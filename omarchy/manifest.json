@@ -1,27 +1,27 @@
 {
   "schemaVersion": 1,
-  "id": "pickforge.pickscribe",
-  "name": "PickScribe",
+  "id": "pickforge.lalia",
+  "name": "Lalia",
   "version": "0.1.0",
-  "author": "Pickforge",
+  "author": "Pickforge Studio",
   "license": "MIT",
-  "description": "PickScribe dictation state, history, and dictionary in a native Omarchy bar panel.",
+  "description": "Pickforge Lalia dictation state, history, and dictionary in a native Omarchy bar panel.",
   "kinds": ["bar-widget"],
   "entryPoints": {
     "barWidget": "Panel.qml"
   },
   "barWidget": {
-    "displayName": "PickScribe",
-    "description": "Microphone icon that shows the dictation state, with a panel for history, timings, and the dictionary.",
+    "displayName": "Lalia",
+    "description": "Marble Tablet icon that shows the dictation state, with a panel for history, timings, and the dictionary.",
     "category": "AI",
-    "aliases": ["pickscribe", "dictation"],
+    "aliases": ["lalia", "pickscribe", "dictation"],
     "allowMultiple": false,
     "defaultSection": "right",
     "defaults": {
-      "executable": "pickscribe"
+      "executable": "lalia"
     },
     "schema": [
-      { "key": "executable", "type": "string", "label": "PickScribe executable", "defaultValue": "pickscribe", "description": "Command or path used to talk to the daemon." }
+      { "key": "executable", "type": "string", "label": "Lalia executable", "defaultValue": "lalia", "description": "Command or path used to talk to the daemon." }
     ]
   }
 }

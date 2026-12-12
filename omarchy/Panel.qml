@@ -8,15 +8,15 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 
-// PickScribe bar icon and panel. All daemon traffic goes through argv
+// Pickforge Lalia bar icon and panel. All daemon traffic goes through argv
 // arrays, never a shell, because history text and terms are user text.
 Panel {
   id: root
-  moduleName: "pickforge.pickscribe"
-  ipcTarget: "pickforge.pickscribe"
+  moduleName: "pickforge.lalia"
+  ipcTarget: "pickforge.lalia"
   manageIpc: false
 
-  readonly property string executable: String(setting("executable", "pickscribe") || "pickscribe")
+  readonly property string executable: String(setting("executable", "lalia") || "lalia")
   readonly property string configPath: Quickshell.env("HOME") + "/.config/pickscribe/pickscribe.toml"
 
   readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
@@ -89,7 +89,7 @@ Panel {
   readonly property string glyphRecord: String.fromCodePoint(0xF044A)
   readonly property string glyphStop: String.fromCodePoint(0xF04DB)
 
-  // Daemon state from `pickscribe watch`.
+  // Daemon state from `lalia watch`.
   property bool daemonUp: false
   property var snapshot: null
   readonly property string daemonState: daemonUp && snapshot ? String(snapshot.state || "idle") : "offline"
@@ -180,7 +180,7 @@ Panel {
     var value = null
     try { value = JSON.parse(text) } catch (e) { value = null }
     if (Array.isArray(value)) return value
-    showError("Unreadable " + what + " from pickscribe")
+    showError("Unreadable " + what + " from lalia")
     return []
   }
 
@@ -350,7 +350,7 @@ Panel {
       if (code === 0) {
         if (job && job.onSuccess) job.onSuccess()
       } else {
-        root.showError(actionError.text || ("pickscribe " + (job ? job.args[0] : "") + " failed"))
+        root.showError(actionError.text || ("lalia " + (job ? job.args[0] : "") + " failed"))
       }
       Qt.callLater(root.pumpActions)
     }
@@ -364,7 +364,7 @@ Panel {
     stderr: StdioCollector { id: updateError }
     onExited: function(code) {
       root.updating = false
-      if (code !== 0) root.showError(updateError.text || "pickscribe update failed")
+      if (code !== 0) root.showError(updateError.text || "lalia update failed")
     }
   }
 
@@ -419,7 +419,7 @@ Panel {
     anchors.fill: parent
     bar: root.bar
     dimmed: root.offline
-    tooltipText: "PickScribe: " + root.stateLabel() + (root.release ? ", update available" : "")
+    tooltipText: "Lalia: " + root.stateLabel() + (root.release ? ", update available" : "")
     iconComponent: Component {
       TabletMark {
         width: 24
@@ -480,7 +480,7 @@ Panel {
           // ---------- Header ----------
           PanelHero {
             width: parent.width
-            title: "PickScribe"
+            title: "Lalia"
             meta: root.stateLabel()
             detail: root.versionText()
             foreground: root.foreground
@@ -514,7 +514,7 @@ Panel {
             textFormat: Text.PlainText
             width: parent.width
             visible: root.offline
-            text: "The daemon is not running. Start pickscribe daemon to dictate."
+            text: "The daemon is not running. Start lalia daemon to dictate."
             color: root.dim
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
