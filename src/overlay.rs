@@ -34,17 +34,19 @@ const SAMPLE_EVERY_US: i64 = 33_000;
 const NOTICE_TIME: Duration = Duration::from_millis(2600);
 
 const SURFACE_ALPHA: f64 = 0.94;
-const HAIRLINE_ALPHA: f64 = 0.14;
+const HAIRLINE_ALPHA: f64 = 0.10;
 
 type Rgb = (f64, f64, f64);
 
-/// Capsule colors: the Pickforge brand tokens surface-1, ember, and text, as on the phone.
+/// Capsule colors: Pickforge v3 ("Marble and Ember") Pontilhado tokens.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Theme {
     surface: Rgb,
-    /// Bars for dictation with AI cleanup.
+    /// Bars for dictation with AI cleanup (ember).
     accent: Rgb,
-    /// Bars for raw dictation, the hairline, and notices.
+    /// Bars for raw dictation (marble).
+    marble: Rgb,
+    /// Notices and live text (ink).
     text: Rgb,
 }
 
@@ -53,6 +55,7 @@ impl Default for Theme {
         Self {
             surface: (15.0 / 255.0, 15.0 / 255.0, 17.0 / 255.0),
             accent: (1.0, 122.0 / 255.0, 26.0 / 255.0),
+            marble: (233.0 / 255.0, 230.0 / 255.0, 223.0 / 255.0),
             text: (242.0 / 255.0, 242.0 / 255.0, 243.0 / 255.0),
         }
     }
@@ -417,11 +420,10 @@ fn draw(cr: &cairo::Context, width: f64, height: f64, view: &View) {
     let (r, g, b) = theme.surface;
     cr.set_source_rgba(r, g, b, SURFACE_ALPHA);
     let _ = cr.fill_preserve();
-    let (r, g, b) = theme.text;
-    cr.set_source_rgba(r, g, b, HAIRLINE_ALPHA);
+    cr.set_source_rgba(1.0, 1.0, 1.0, HAIRLINE_ALPHA);
     cr.set_line_width(1.0);
     let _ = cr.stroke();
-    let color = |raw: bool| if raw { theme.text } else { theme.accent };
+    let color = |raw: bool| if raw { theme.marble } else { theme.accent };
     let (count, left) = if view.text.is_empty() {
         (BARS, (width - bars_width(BARS)) / 2.0)
     } else {

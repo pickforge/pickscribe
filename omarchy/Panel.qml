@@ -23,10 +23,67 @@ Panel {
   readonly property color accent: Commons.Color.accent
   readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property color dim: Qt.darker(foreground, 1.55)
+  readonly property color brandMarble: "#E9E6DF"
+  readonly property color brandEmber: "#FF7A1A"
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
-  readonly property string glyphMic: String.fromCodePoint(0xF036C)
-  readonly property string glyphMicOff: String.fromCodePoint(0xF036D)
+  // Canonical 48x48 Marble and Ember Tablet mark (solid < 64 px).
+  component TabletMark: Canvas {
+    property color marbleColor: root.brandMarble
+    property color emberColor: root.brandEmber
+    property real emberOpacity: 1.0
+    property bool showEmber: true
+
+    onMarbleColorChanged: requestPaint()
+    onEmberColorChanged: requestPaint()
+    onEmberOpacityChanged: requestPaint()
+    onShowEmberChanged: requestPaint()
+    onWidthChanged: requestPaint()
+    onHeightChanged: requestPaint()
+
+    onPaint: {
+      var ctx = getContext("2d")
+      ctx.reset()
+      var s = Math.min(width, height) / 48.0
+      if (s <= 0) return
+      ctx.save()
+      ctx.translate((width - 48 * s) / 2, (height - 48 * s) / 2)
+      ctx.scale(s, s)
+
+      // Marble rounded tablet: x=8, y=4, w=29, h=37, rx=6
+      ctx.fillStyle = marbleColor
+      ctx.beginPath()
+      ctx.moveTo(14, 4)
+      ctx.lineTo(31, 4)
+      ctx.arcTo(37, 4, 37, 10, 6)
+      ctx.lineTo(37, 35)
+      ctx.arcTo(37, 41, 31, 41, 6)
+      ctx.lineTo(14, 41)
+      ctx.arcTo(8, 41, 8, 35, 6)
+      ctx.lineTo(8, 10)
+      ctx.arcTo(8, 4, 14, 4, 6)
+      ctx.closePath()
+      ctx.fill()
+
+      // Lower-right circular chip cutout: cx=35, cy=38, r=10.2
+      ctx.globalCompositeOperation = "destination-out"
+      ctx.beginPath()
+      ctx.arc(35, 38, 10.2, 0, Math.PI * 2)
+      ctx.fill()
+
+      // Forge ember dot: cx=35.5, cy=38.5, r=6.3
+      ctx.globalCompositeOperation = "source-over"
+      if (showEmber) {
+        ctx.globalAlpha = emberOpacity
+        ctx.fillStyle = emberColor
+        ctx.beginPath()
+        ctx.arc(35.5, 38.5, 6.3, 0, Math.PI * 2)
+        ctx.fill()
+      }
+      ctx.restore()
+    }
+  }
+
   readonly property string glyphDelete: String.fromCodePoint(0xF01B4)
   readonly property string glyphClose: String.fromCodePoint(0xF0156)
   readonly property string glyphRecord: String.fromCodePoint(0xF044A)
@@ -337,17 +394,16 @@ Panel {
 
   // ---------------------------------------------------------------- bar icon
 
-  // Listening: a quick, shallow pulse. Thinking: a slow, deeper breath.
-  // The pulse fades the glyph color so the button keeps its own opacity.
+  // Default is the solid Tablet icon. While listening, its ember pulses; while thinking,
+  // it breathes slowly. Offline dims the mark.
   property real pulse: 1.0
-  readonly property color iconColor: root.listening && !root.rawMode ? root.accent : root.barForeground
 
   SequentialAnimation {
     running: root.listening
     loops: Animation.Infinite
-    NumberAnimation { target: root; property: "pulse"; to: 0.55; duration: 650; easing.type: Easing.InOutSine }
+    NumberAnimation { target: root; property: "pulse"; to: 0.35; duration: 650; easing.type: Easing.InOutSine }
     NumberAnimation { target: root; property: "pulse"; to: 1.0; duration: 650; easing.type: Easing.InOutSine }
-    onStopped: root.pulse = 1
+    onStopped: root.pulse = 1.0
   }
 
   SequentialAnimation {
@@ -355,17 +411,25 @@ Panel {
     loops: Animation.Infinite
     NumberAnimation { target: root; property: "pulse"; to: 0.3; duration: 1100; easing.type: Easing.InOutSine }
     NumberAnimation { target: root; property: "pulse"; to: 1.0; duration: 1100; easing.type: Easing.InOutSine }
-    onStopped: root.pulse = 1
+    onStopped: root.pulse = 1.0
   }
 
   BarIconButton {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: root.offline ? root.glyphMicOff : root.glyphMic
     dimmed: root.offline
-    foreground: Qt.rgba(root.iconColor.r, root.iconColor.g, root.iconColor.b, root.pulse)
     tooltipText: "PickScribe: " + root.stateLabel() + (root.release ? ", update available" : "")
+    iconComponent: Component {
+      TabletMark {
+        width: 24
+        height: 24
+        opacity: root.offline ? 0.45 : 1.0
+        emberColor: root.listening && root.rawMode ? root.brandMarble : root.brandEmber
+        emberOpacity: root.listening || root.thinking ? root.pulse : 1.0
+        showEmber: !root.offline
+      }
+    }
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.MiddleButton) root.toggleRecording()
       else if (buttonCode === Qt.LeftButton) root.toggle()
@@ -423,13 +487,13 @@ Panel {
             fontFamily: root.fontFamily
 
             iconComponent: Component {
-              Text {
-                textFormat: Text.PlainText
-                text: root.offline ? root.glyphMicOff : root.glyphMic
-                color: root.listening ? root.accent : root.foreground
-                opacity: root.offline ? 0.45 : root.pulse
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.display
+              TabletMark {
+                width: Style.font.display
+                height: Style.font.display
+                opacity: root.offline ? 0.45 : 1.0
+                emberColor: root.listening && root.rawMode ? root.brandMarble : root.brandEmber
+                emberOpacity: root.listening || root.thinking ? root.pulse : 1.0
+                showEmber: !root.offline
               }
             }
           }
