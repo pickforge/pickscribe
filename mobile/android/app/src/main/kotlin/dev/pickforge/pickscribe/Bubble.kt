@@ -392,7 +392,7 @@ class Bubble(
             orientation = LinearLayout.VERTICAL
             setPadding(dp(8), dp(16), dp(8), dp(8))
             background = GradientDrawable().apply {
-                cornerRadius = dp(24).toFloat()
+                cornerRadius = dp(22).toFloat()
                 setColor(PANEL)
                 setStroke(dp(1), BORDER)
             }
@@ -483,8 +483,8 @@ class Bubble(
         private const val HINT_MS = 3_000L
         private val TEXT = Color.parseColor("#F2F2F3")
         private val EMBER = Color.parseColor("#FF7A1A")
-        private val PANEL = Color.parseColor("#F2141417")
-        private val BORDER = Color.parseColor("#1FF2F2F3")
-        private val RIPPLE = Color.parseColor("#33F2F2F3")
+        private val PANEL = Color.parseColor("#F20F0F11")
+        private val BORDER = Color.parseColor("#1AFFFFFF")
+        private val RIPPLE = Color.parseColor("#24F2F2F3")
     }
 }

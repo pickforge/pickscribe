@@ -226,11 +226,7 @@ class _Preview extends StatelessWidget {
   Widget build(BuildContext context) {
     return Container(
       height: 128,
-      decoration: BoxDecoration(
-        color: Palette.canvas,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: Palette.border),
-      ),
+      decoration: BoxDecoration(color: Palette.canvas, borderRadius: BorderRadius.circular(20)),
       padding: const EdgeInsets.symmetric(horizontal: 14),
       child: Row(
         children: [

@@ -13,6 +13,9 @@ Future<void> main() async {
     yield LicenseEntryWithLineBreaks([
       'Geist',
     ], await rootBundle.loadString('assets/fonts/OFL.txt'));
+    yield LicenseEntryWithLineBreaks([
+      'GFS Didot',
+    ], await rootBundle.loadString('assets/fonts/GFSDidot-OFL.txt'));
   });
   final services = await Services.start();
   runApp(PickScribeApp(services: services));

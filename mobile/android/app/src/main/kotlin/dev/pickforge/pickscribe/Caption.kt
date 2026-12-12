@@ -81,7 +81,7 @@ class Caption(private val context: Context, private val params: WindowManager.La
         setPadding(dp(14), dp(9), dp(14), dp(9))
         maxLines = MAX_LINES
         background = GradientDrawable().apply {
-            cornerRadius = dp(18).toFloat()
+            cornerRadius = dp(20).toFloat()
             setColor(PANEL)
             setStroke(dp(1), BORDER)
         }
@@ -109,7 +109,7 @@ class Caption(private val context: Context, private val params: WindowManager.La
         private const val MAX_WIDTH_DP = 280
         private const val MIN_WIDTH_DP = 120
         private val TEXT = Color.parseColor("#F2F2F3")
-        private val PANEL = Color.parseColor("#F2141417")
-        private val BORDER = Color.parseColor("#1FF2F2F3")
+        private val PANEL = Color.parseColor("#F20F0F11")
+        private val BORDER = Color.parseColor("#1AFFFFFF")
     }
 }

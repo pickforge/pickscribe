@@ -1,9 +1,11 @@
 import 'dart:io';
 
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pickscribe/main.dart';
 import 'package:pickscribe/services.dart';
+import 'package:pickscribe/ui/theme.dart';
 
 void fakePlatform({required bool service}) {
   final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
@@ -41,7 +43,8 @@ void main() {
     fakePlatform(service: false);
     final services = await start(tester, onboarded: false);
     await tester.pumpWidget(PickScribeApp(services: services));
-    await tester.pumpAndSettle();
+    // Onboarding shows the 8 fps animated Tablet mark at 64 px, so pump instead of settling.
+    await tester.pump(const Duration(milliseconds: 300));
     expect(find.text('Set up PickScribe'), findsOneWidget);
 
     await tester.tap(find.text('Skip for now'));
@@ -65,5 +68,25 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Hidden in apps'), findsOneWidget);
     expect(find.text('Portuguese, English'), findsOneWidget);
+  });
+
+  testWidgets('selected FilterChip renders dark text on marble', (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildTheme(),
+        home: Scaffold(
+          body: Row(
+            children: [
+              FilterChip(label: const Text('Portuguese'), selected: true, onSelected: (_) {}),
+              FilterChip(label: const Text('Spanish'), selected: false, onSelected: (_) {}),
+            ],
+          ),
+        ),
+      ),
+    );
+    final selectedStyle = DefaultTextStyle.of(tester.element(find.text('Portuguese'))).style;
+    final unselectedStyle = DefaultTextStyle.of(tester.element(find.text('Spanish'))).style;
+    expect(selectedStyle.color, Palette.onMarble);
+    expect(unselectedStyle.color, Palette.text);
   });
 }

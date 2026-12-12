@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../models.dart';
 import '../services.dart';
+import 'calliope_bust.dart';
 import 'models_screen.dart';
 import 'theme.dart';
 import 'widgets.dart';
@@ -29,13 +30,41 @@ class OnboardingScreen extends StatelessWidget {
             final progress = services.models.progressOf(recommendedModel);
             final error = services.models.errorOf(recommendedModel);
             final ready = status.microphone && status.service && hasModel;
+            final bustState = ready ? CalliopeState.idle : CalliopeState.needsYou;
             return ListView(
-              padding: const EdgeInsets.fromLTRB(20, 24, 20, 24),
+              padding: const EdgeInsets.fromLTRB(18, 20, 18, 24),
               children: [
-                const Align(alignment: Alignment.centerLeft, child: BrandMark(size: 64)),
-                const SizedBox(height: 16),
-                Text('Set up PickScribe', style: Theme.of(context).textTheme.headlineMedium),
-                const SizedBox(height: 28),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    CalliopeBust(state: bustState, width: 100, height: 120),
+                    const SizedBox(width: 16),
+                    Expanded(
+                      child: Padding(
+                        padding: const EdgeInsets.only(bottom: 10),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Set up PickScribe',
+                              style: Theme.of(context).textTheme.headlineMedium,
+                            ),
+                            const SizedBox(height: 6),
+                            Text(
+                              bustState.label,
+                              style: TextStyle(
+                                fontFamily: mono,
+                                fontSize: 11,
+                                color: bustState.labelColor,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 24),
                 _Step(
                   number: 1,
                   title: 'Allow the microphone',
