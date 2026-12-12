@@ -1,10 +1,14 @@
 <p align="center">
-  <img src="assets/branding/pickscribe-hero-art.png" alt="PickScribe" width="760">
+  <img src="assets/branding/pickscribe-hero-plate.svg" alt="PickScribe" width="100%">
 </p>
 
 # PickScribe
 
 Dictation for Linux. Tap Right Alt, speak, and tap it again. PickScribe transcribes your speech on your own GPU, cleans the text with Claude, and pastes it into the app you are using. An [Android app](#android) is in development.
+
+<p align="center">
+  <img src="assets/branding/pickscribe-diptych-plate.svg" alt="Calliope writing on a marble tablet" width="100%">
+</p>
 
 A small capsule floats at the bottom of the screen while you dictate. It shows the sound waves while it listens and a moving pulse while it thinks. While you speak, it also shows the end of the text heard so far, since Whisper transcribes during the recording and not only after it. It never takes keyboard focus, and clicks pass through it.
 
@@ -183,6 +187,6 @@ MIT © 2026 Pickforge Studio
 
 <p align="center">
   <a href="https://pickforge.dev">
-    <img src="assets/branding/pickforge-studio-footer.svg" alt="Pickforge Studio" width="560">
+    <img src="assets/branding/pickforge-studio-footer.svg" alt="Pickforge Studio" width="100%">
   </a>
 </p>
