@@ -1,7 +1,7 @@
 name: pickscribe
 description: "PickScribe dictation for Android"
 publish_to: 'none'
-version: 0.3.0+300
+version: 0.3.1+301
 
 environment:
   sdk: ^3.13.5
