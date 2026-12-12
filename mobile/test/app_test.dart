@@ -41,7 +41,8 @@ void main() {
     fakePlatform(service: false);
     final services = await start(tester, onboarded: false);
     await tester.pumpWidget(PickScribeApp(services: services));
-    await tester.pumpAndSettle();
+    // Onboarding shows the 8 fps animated Tablet mark at 64 px, so pump instead of settling.
+    await tester.pump(const Duration(milliseconds: 300));
     expect(find.text('Set up PickScribe'), findsOneWidget);
 
     await tester.tap(find.text('Skip for now'));

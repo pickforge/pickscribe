@@ -5,6 +5,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
@@ -19,8 +20,8 @@ import kotlin.math.pow
 import kotlin.math.sin
 
 /**
- * The round bubble: the PickScribe mark at rest, bars that follow the voice while listening, and
- * an arc that turns around the rim while thinking.
+ * The round bubble: the solid Marble Tablet mark at rest, bars that follow the voice while
+ * listening, and an arc that turns around the rim while thinking.
  */
 class BubbleView(context: Context) : View(context) {
     enum class Mode { IDLE, LISTENING, THINKING }
@@ -49,12 +50,15 @@ class BubbleView(context: Context) : View(context) {
         strokeCap = Paint.Cap.ROUND
     }
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val spark = Paint(Paint.ANTI_ALIAS_FLAG)
     private val arc = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
     }
     private val box = RectF()
+    private val tabletPath = Path()
+    private var markOriginX = 0f
+    private var markOriginY = 0f
+    private var markScale = 1f
 
     init {
         // Lets the display drop from 120 Hz while only the bubble moves.
@@ -139,15 +143,22 @@ class BubbleView(context: Context) : View(context) {
         )
         shine = LinearGradient(
             0f, cy - radius, 0f, cy + radius,
-            // The lower edge stays visible, so the orb keeps its outline over a black app.
-            alpha(TEXT, 0.3f), alpha(TEXT, 0.14f),
+            // Subtle Pontilhado hairline so the orb keeps its edge over a dark app.
+            alpha(Color.WHITE, 0.18f), alpha(Color.WHITE, 0.08f),
             Shader.TileMode.CLAMP,
         )
-        spark.shader = RadialGradient(
-            dotX(), cy, DOT * unit * 2.4f,
-            alpha(EMBER, 0.4f), Color.TRANSPARENT,
-            Shader.TileMode.CLAMP,
-        )
+        val markSize = radius * 1.15f
+        markScale = markSize / 48f
+        markOriginX = cx - markSize / 2f
+        markOriginY = cy - markSize / 2f
+        val rectPath = Path().apply {
+            addRoundRect(RectF(8f, 4f, 37f, 41f), 6f, 6f, Path.Direction.CW)
+        }
+        val chipPath = Path().apply {
+            addCircle(35f, 38f, 10.2f, Path.Direction.CW)
+        }
+        tabletPath.reset()
+        tabletPath.op(rectPath, chipPath, Path.Op.DIFFERENCE)
         rim.strokeWidth = max(1f, size * 0.022f)
         arc.strokeWidth = max(1.5f, size * 0.035f)
         ink.strokeWidth = unit * 1.3f
@@ -195,16 +206,16 @@ class BubbleView(context: Context) : View(context) {
         }
     }
 
-    // The PickScribe mark: three bars, then the ember dot.
+    // Canonical solid Marble Tablet mark (48-unit grid) at rest.
     private fun drawMark(canvas: Canvas) {
-        ink.color = alpha(TEXT, 0.92f)
-        for ((i, half) in MARK.withIndex()) {
-            val x = cx + (MARK_START + i * GAP) * unit
-            canvas.drawLine(x, cy - half * unit, x, cy + half * unit, ink)
-        }
-        canvas.drawCircle(dotX(), cy, DOT * unit * 2.4f, spark)
+        canvas.save()
+        canvas.translate(markOriginX, markOriginY)
+        canvas.scale(markScale, markScale)
+        fill.color = MARBLE
+        canvas.drawPath(tabletPath, fill)
         fill.color = EMBER
-        canvas.drawCircle(dotX(), cy, DOT * unit, fill)
+        canvas.drawCircle(35.5f, 38.5f, 6.3f, fill)
+        canvas.restore()
     }
 
     private fun drawBars(canvas: Canvas, accent: Int) {
@@ -235,9 +246,7 @@ class BubbleView(context: Context) : View(context) {
         }
     }
 
-    private fun dotX() = cx + (MARK_START + (MARK.size - 1) * GAP + DOT_OFFSET) * unit
-
-    private fun accent() = if (raw) TEXT else EMBER
+    private fun accent() = if (raw) MARBLE else EMBER
 
     // Maps the microphone level from room noise at -50 dB to close speech at -15 dB.
     private fun loudness(rms: Float) =
@@ -247,11 +256,7 @@ class BubbleView(context: Context) : View(context) {
 
     companion object {
         // In units of a tenth of the orb's radius.
-        private val MARK = floatArrayOf(1.5f, 3.3f, 2.1f)
-        private const val MARK_START = -4.7f
         private const val GAP = 2.4f
-        private const val DOT = 1.75f
-        private const val DOT_OFFSET = 3.5f
 
         private val SHAPE = floatArrayOf(0.45f, 0.75f, 1f, 0.75f, 0.45f)
         private val SWAY = intArrayOf(3, 2, 4, 2, 3)
@@ -268,8 +273,9 @@ class BubbleView(context: Context) : View(context) {
         private const val SHADOW = 1.15f
 
         private val EMBER = Color.parseColor("#FF7A1A")
+        private val MARBLE = Color.parseColor("#E9E6DF")
         private val TEXT = Color.parseColor("#F2F2F3")
-        private val BODY_TOP = Color.parseColor("#26262B")
-        private val BODY_BOTTOM = Color.parseColor("#0B0B0D")
+        private val BODY_TOP = Color.parseColor("#17171A")
+        private val BODY_BOTTOM = Color.parseColor("#0A0A0B")
     }
 }

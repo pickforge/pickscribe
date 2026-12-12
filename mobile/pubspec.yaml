@@ -24,7 +24,11 @@ flutter:
   assets:
     - assets/samples/jfk.wav
     - assets/fonts/OFL.txt
+    - assets/fonts/GFSDidot-OFL.txt
   fonts:
+    - family: GFS Didot
+      fonts:
+        - asset: assets/fonts/GFSDidot-Regular.ttf
     - family: Geist
       fonts:
         - asset: assets/fonts/Geist-Regular.ttf

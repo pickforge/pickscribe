@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 
 import '../services.dart';
 import 'theme.dart';
@@ -15,7 +16,7 @@ class PageHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 12, 8, 8),
+      padding: const EdgeInsets.fromLTRB(18, 12, 8, 8),
       child: Row(
         children: [
           Expanded(child: Text(title, style: Theme.of(context).textTheme.headlineMedium)),
@@ -26,7 +27,7 @@ class PageHeader extends StatelessWidget {
   }
 }
 
-/// A titled group of rows on one card.
+/// A titled group of rows on one card, using spacing instead of dividers.
 class Section extends StatelessWidget {
   const Section({super.key, this.title, required this.children, this.padding});
 
@@ -37,7 +38,7 @@ class Section extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: padding ?? const EdgeInsets.fromLTRB(16, 0, 16, 20),
+      padding: padding ?? const EdgeInsets.fromLTRB(18, 0, 18, 20),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -47,13 +48,16 @@ class Section extends StatelessWidget {
               child: Text(title!.toUpperCase(), style: Theme.of(context).textTheme.labelSmall),
             ),
           SurfaceCard(
-            child: Column(
-              children: [
-                for (var i = 0; i < children.length; i++) ...[
-                  if (i > 0) const Divider(indent: 16, endIndent: 16),
-                  children[i],
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              child: Column(
+                children: [
+                  for (var i = 0; i < children.length; i++) ...[
+                    if (i > 0) const SizedBox(height: 2),
+                    children[i],
+                  ],
                 ],
-              ],
+              ),
             ),
           ),
         ],
@@ -73,10 +77,7 @@ class SurfaceCard extends StatelessWidget {
     return Material(
       color: color,
       clipBehavior: Clip.antiAlias,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(20),
-        side: const BorderSide(color: Palette.border),
-      ),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
       child: child,
     );
   }
@@ -127,7 +128,7 @@ class SettingRow extends StatelessWidget {
                 ),
               if (onTap != null) ...[
                 const SizedBox(width: 4),
-                const Icon(Icons.chevron_right_rounded, color: Palette.faint),
+                const Icon(Icons.chevron_right_rounded, color: Palette.muted),
               ],
             ],
           ),
@@ -135,7 +136,7 @@ class SettingRow extends StatelessWidget {
   }
 }
 
-/// A short centered message with the PickScribe mark, for empty lists.
+/// A short centered message with the Marble Tablet mark, for empty lists.
 class EmptyState extends StatelessWidget {
   const EmptyState(this.message, {super.key, this.action});
 
@@ -155,7 +156,7 @@ class EmptyState extends StatelessWidget {
             Text(
               message,
               textAlign: TextAlign.center,
-              style: const TextStyle(color: Palette.muted, fontSize: 15, height: 1.4),
+              style: const TextStyle(color: Palette.muted, fontSize: 15, height: 1.45),
             ),
             if (action != null) ...[const SizedBox(height: 20), action!],
           ],
@@ -165,59 +166,189 @@ class EmptyState extends StatelessWidget {
   }
 }
 
-/// The PickScribe mark: brackets around a waveform, with the ember dot where text lands.
-class BrandMark extends StatelessWidget {
+/// Canonical Pickforge v3 Tablet mark: marble writing tablet with lower-right chip and ember.
+/// Solid below 64 px; 1-bit Bayer 4x4 dithered at 8 fps at 64 px and above (static when faded
+/// or when reduced motion is enabled).
+class BrandMark extends StatefulWidget {
   const BrandMark({super.key, this.size = 48, this.faded = false});
 
   final double size;
   final bool faded;
 
   @override
-  Widget build(BuildContext context) => CustomPaint(
-    size: Size.square(size),
-    painter: _MarkPainter(faded: faded),
-  );
+  State<BrandMark> createState() => _BrandMarkState();
 }
 
-class _MarkPainter extends CustomPainter {
-  const _MarkPainter({required this.faded});
+class _BrandMarkState extends State<BrandMark> with SingleTickerProviderStateMixin {
+  Ticker? _ticker;
+  int _step = 0;
+
+  bool get _shouldAnimate {
+    if (widget.size < 64 || widget.faded) return false;
+    return !MediaQuery.disableAnimationsOf(context);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncTicker();
+  }
+
+  @override
+  void didUpdateWidget(BrandMark oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.size != widget.size || oldWidget.faded != widget.faded) {
+      _syncTicker();
+    }
+  }
+
+  void _syncTicker() {
+    if (_shouldAnimate) {
+      _ticker ??= createTicker((elapsed) {
+        final next = elapsed.inMilliseconds ~/ 125;
+        if (next != _step) setState(() => _step = next);
+      });
+      if (!_ticker!.isActive) _ticker!.start();
+    } else {
+      _ticker?.stop();
+    }
+  }
+
+  @override
+  void dispose() {
+    _ticker?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final dither = widget.size >= 64;
+    final reducedMotion = widget.faded || MediaQuery.disableAnimationsOf(context);
+    return CustomPaint(
+      size: Size.square(widget.size),
+      painter: dither
+          ? _DitherTabletPainter(faded: widget.faded, reducedMotion: reducedMotion, t: _step / 8.0)
+          : _SolidTabletPainter(faded: widget.faded),
+    );
+  }
+}
+
+/// Draws the solid 48x48 Tablet mark (used under 64 px and inside the bubble).
+void _paintSolidTablet(Canvas canvas, double size, {required Color marble, Color? ember}) {
+  canvas.save();
+  canvas.scale(size / 48);
+  final tablet = Path()
+    ..addRRect(
+      RRect.fromRectAndRadius(const Rect.fromLTWH(8, 4, 29, 37), const Radius.circular(6)),
+    );
+  final chip = Path()..addOval(Rect.fromCircle(center: const Offset(35, 38), radius: 10.2));
+  final carved = Path.combine(PathOperation.difference, tablet, chip);
+  canvas.drawPath(carved, Paint()..color = marble);
+  if (ember != null) {
+    canvas.drawCircle(const Offset(35.5, 38.5), 6.3, Paint()..color = ember);
+  }
+  canvas.restore();
+}
+
+class _SolidTabletPainter extends CustomPainter {
+  const _SolidTabletPainter({required this.faded});
 
   final bool faded;
 
   @override
   void paint(Canvas canvas, Size size) {
-    // The mark is drawn on the 128-unit grid of pickscribe-mark-128.svg.
-    canvas.scale(size.width / 128);
-    final ink = faded ? Palette.faint : Palette.text;
-    final bracket = Paint()
-      ..color = ink
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 3
-      ..strokeCap = StrokeCap.square;
-    for (final points in const [
-      [Offset(36, 52), Offset(36, 32), Offset(52, 32)],
-      [Offset(36, 76), Offset(36, 96), Offset(52, 96)],
-      [Offset(76, 32), Offset(92, 32), Offset(92, 52)],
-      [Offset(76, 96), Offset(92, 96), Offset(92, 76)],
-    ]) {
-      canvas.drawPath(Path()..addPolygon(points, false), bracket);
-    }
-    final wave = Paint()
-      ..color = ink.withValues(alpha: 0.55)
-      ..strokeWidth = 2
-      ..strokeCap = StrokeCap.round;
-    canvas.drawCircle(const Offset(58, 64), 1, wave..style = PaintingStyle.fill);
-    canvas.drawLine(const Offset(62, 58), const Offset(62, 70), wave);
-    canvas.drawLine(const Offset(66, 52), const Offset(66, 76), wave);
-    canvas.drawCircle(
-      const Offset(86, 64),
-      6,
-      Paint()..color = faded ? Palette.faint : Palette.ember,
+    _paintSolidTablet(
+      canvas,
+      size.shortestSide,
+      marble: faded ? Palette.muted : Palette.marble,
+      ember: faded ? null : Palette.ember,
     );
   }
 
   @override
-  bool shouldRepaint(_MarkPainter oldDelegate) => faded != oldDelegate.faded;
+  bool shouldRepaint(_SolidTabletPainter oldDelegate) => faded != oldDelegate.faded;
+}
+
+class _DitherTabletPainter extends CustomPainter {
+  const _DitherTabletPainter({required this.faded, required this.reducedMotion, required this.t});
+
+  final bool faded;
+  final bool reducedMotion;
+  final double t;
+
+  static const _bayer = <double>[
+    0.5 / 16,
+    8.5 / 16,
+    2.5 / 16,
+    10.5 / 16,
+    12.5 / 16,
+    4.5 / 16,
+    14.5 / 16,
+    6.5 / 16,
+    3.5 / 16,
+    11.5 / 16,
+    1.5 / 16,
+    9.5 / 16,
+    15.5 / 16,
+    7.5 / 16,
+    13.5 / 16,
+    5.5 / 16,
+  ];
+
+  static bool _insideTablet(double x, double y) {
+    final dx = math.max((x - 22.5).abs() - 14.5 + 6.0, 0.0);
+    final dy = math.max((y - 22.5).abs() - 18.5 + 6.0, 0.0);
+    return math.sqrt(dx * dx + dy * dy) <= 6.0;
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const n = 36;
+    const k = n / 48.0;
+    final cell = size.shortestSide / n;
+    final az = ((225 + (reducedMotion ? 0 : 14 * math.sin(t * 0.7))) * math.pi) / 180;
+    final lx = math.cos(az);
+    final ly = math.sin(az);
+    final glow = faded ? 0.0 : (reducedMotion ? 0.8 : 0.72 + 0.28 * math.sin(t * 2.2));
+    final marblePaint = Paint()..color = faded ? Palette.muted : Palette.marble;
+    final emberPaint = Paint()..color = Palette.ember;
+
+    for (var y = 0; y < n; y++) {
+      for (var x = 0; x < n; x++) {
+        final px = (x + 0.5) / k;
+        final py = (y + 0.5) / k;
+        final thr = _bayer[(x & 3) + ((y & 3) << 2)];
+        final bd = math.sqrt((px - 35) * (px - 35) + (py - 38) * (py - 38));
+        final ed = math.sqrt((px - 35.5) * (px - 35.5) + (py - 38.5) * (py - 38.5));
+
+        Paint? paint;
+        if (ed <= 6.3) {
+          if (!faded) paint = emberPaint;
+        } else if (bd > 10.2 && _insideTablet(px, py)) {
+          final edge =
+              !_insideTablet(px - 1.4, py - 1.4) ||
+              !_insideTablet(px + 1.4, py - 1.4) ||
+              !_insideTablet(px - 1.4, py + 1.4);
+          final lit = 0.6 + (0.52 * ((px - 22.5) * lx + (py - 22.5) * ly)) / 18;
+          final heat = glow > 0 ? math.max(0.0, 1.0 - (bd - 10.2) / (8 + 5 * glow)) * glow : 0.0;
+          if (lit > thr || (edge && lit > 0.3)) {
+            paint = marblePaint;
+          } else if (heat > thr * 1.05) {
+            paint = emberPaint;
+          }
+        }
+        if (paint != null) {
+          canvas.drawRect(Rect.fromLTWH(x * cell, y * cell, cell + 0.25, cell + 0.25), paint);
+        }
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(_DitherTabletPainter oldDelegate) =>
+      faded != oldDelegate.faded ||
+      reducedMotion != oldDelegate.reducedMotion ||
+      t != oldDelegate.t;
 }
 
 /// The bubble as it looks over other apps at rest, for the size and opacity preview. It
@@ -243,36 +374,20 @@ class _BubblePainter extends CustomPainter {
     final s = size.shortestSide;
     final center = size.center(Offset.zero);
     final radius = s / 2 - s * 0.06;
-    canvas.drawCircle(center, radius, Paint()..color = const Color(0xFF0F0F11));
+    canvas.drawCircle(center, radius, Paint()..color = Palette.surface);
     canvas.drawCircle(
       center,
       radius,
       Paint()
         ..style = PaintingStyle.stroke
-        ..strokeWidth = s * 0.04
-        ..color = Palette.faint,
+        ..strokeWidth = s * 0.03
+        ..color = Palette.border,
     );
-    final ink = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeCap = StrokeCap.round
-      ..strokeWidth = s * 0.07
-      ..color = Palette.text;
-    final w = s * 0.12;
-    final h = s * 0.2;
-    final cx = center.dx;
-    final cy = center.dy;
-    canvas.drawRRect(
-      RRect.fromLTRBR(cx - w, cy - h * 1.1, cx + w, cy + h * 0.5, Radius.circular(w)),
-      ink,
-    );
-    canvas.drawArc(
-      Rect.fromLTRB(cx - w * 1.8, cy - h * 0.6, cx + w * 1.8, cy + h * 0.9),
-      20 * math.pi / 180,
-      140 * math.pi / 180,
-      false,
-      ink,
-    );
-    canvas.drawLine(Offset(cx, cy + h * 0.9), Offset(cx, cy + h * 1.4), ink);
+    final markSize = radius * 1.15;
+    canvas.save();
+    canvas.translate(center.dx - markSize / 2, center.dy - markSize / 2);
+    _paintSolidTablet(canvas, markSize, marble: Palette.marble, ember: Palette.ember);
+    canvas.restore();
   }
 
   @override
@@ -329,7 +444,7 @@ class Meter extends StatelessWidget {
             height: 4,
             margin: const EdgeInsets.only(right: 2),
             decoration: BoxDecoration(
-              color: i <= value ? Palette.ember : Palette.raised,
+              color: i <= value ? Palette.marble : Palette.raised,
               borderRadius: BorderRadius.circular(2),
             ),
           ),
@@ -338,7 +453,7 @@ class Meter extends StatelessWidget {
   }
 }
 
-/// A small rounded label, such as "Not inserted" on a history item.
+/// A small rounded pill label, such as "Not inserted" on a history item.
 class Tag extends StatelessWidget {
   const Tag(this.text, {super.key, this.color = Palette.ember});
 
@@ -348,14 +463,14 @@ class Tag extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
       decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.12),
-        borderRadius: BorderRadius.circular(8),
+        color: color.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(999),
       ),
       child: Text(
         text,
-        style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: color),
+        style: TextStyle(fontFamily: mono, fontSize: 11, fontWeight: FontWeight.w500, color: color),
       ),
     );
   }
