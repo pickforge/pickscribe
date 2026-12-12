@@ -199,16 +199,17 @@ ThemeData buildTheme() {
       color: Palette.ember,
       linearTrackColor: Palette.raised,
     ),
-    chipTheme: const ChipThemeData(
+    chipTheme: ChipThemeData(
       backgroundColor: Palette.raised,
       selectedColor: Palette.marble,
       side: BorderSide.none,
-      labelStyle: TextStyle(fontFamily: sans, fontSize: 13.5, color: Palette.text),
-      secondaryLabelStyle: TextStyle(
+      labelStyle: TextStyle(
         fontFamily: sans,
         fontSize: 13.5,
-        fontWeight: FontWeight.w600,
-        color: Palette.onMarble,
+        fontWeight: FontWeight.w500,
+        color: WidgetStateColor.resolveWith(
+          (states) => states.contains(WidgetState.selected) ? Palette.onMarble : Palette.text,
+        ),
       ),
       shape: _pill,
       checkmarkColor: Palette.onMarble,
